@@ -1,9 +1,9 @@
 {
-  "$schema": "https://unpkg.com/flare-plugin-sdk@0.1.0-beta.10/skill/flare-plugin/manifest.schema.json",
+  "$schema": "https://unpkg.com/flare-plugin-sdk@0.1.0-beta.11/skill/flare-plugin/manifest.schema.json",
   "schemaVersion": 1,
-  "apiVersion": 1,
+  "apiVersion": 2,
   "id": "dev.maxlec.zhihu",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "defaultLocale": "zh-Hans",
   "name": { "key": "plugin.name", "fallback": "Zhihu" },
   "description": { "key": "plugin.description", "fallback": "Zhihu hot list, recommendations and answers" },
@@ -37,6 +37,11 @@
       }
     ],
     "capabilities": {
+      "flare.datasource.account-capabilities/v1": {
+        "operations": {
+          "negotiate": {}
+        }
+      },
       "flare.datasource.timeline/v1": {
         "operations": {
           "page": {
@@ -54,6 +59,8 @@
         "operations": {
           "detail": {},
           "context": { "directions": ["refresh", "older"] },
+          "contextTabs": {},
+          "contextPage": { "directions": ["refresh", "older"] },
           "mutate": {}
         }
       },

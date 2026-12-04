@@ -61,8 +61,14 @@ function json(value) {
   };
 }
 
+let overrideRoute = null;
+
 function route(request) {
   requests.push(request);
+  if (overrideRoute) {
+    const custom = overrideRoute(request);
+    if (custom) return custom;
+  }
   const url = new URL(request.url);
   const path = url.pathname;
   const search = url.search;
@@ -114,22 +120,26 @@ function route(request) {
   }
   if (path === "/api/v4/questions/999" || path === "/api/v4/questions/456" || path === "/api/v4/questions/" + longQuestionId) {
     return json({
-      id: path.split("/").at(-1), title: "今天的热门问题", answer_count: 2,
+      id: path.split("/").at(-1), title: "今天的热门问题", answer_count: 2, follower_count: 962,
+      author: { id: "u99", url_token: "asker", name: "提问者小王" },
+      topics: [{ name: "LLM" }, { name: "AI" }],
       detail: "<p>问题完整描述</p>", created: 1700000300,
     });
   }
   if (path === "/api/v4/questions/999/feeds" || path === "/api/v4/questions/456/feeds") {
     const second = search.includes("offset=");
+    const expectedLimit = url.searchParams.get("limit");
+    const order = url.searchParams.get("order") || "default";
     if (second) assert.equal(url.searchParams.get("offset"), "next+offset");
-    else assert.equal(url.searchParams.get("limit"), "19");
+    else assert.ok(expectedLimit === "19" || expectedLimit === "20");
     return json({
       data: [{
         type: "feed",
-        target: { type: "answer", id: second ? "124" : "123", excerpt: "回答列表摘要" },
+        target: { type: "answer", id: order === "updated" ? "125" : (second ? "124" : "123"), excerpt: order === "updated" ? "最新回答摘要" : "回答列表摘要" },
       }],
       paging: second ? { is_end: true } : {
         is_end: false,
-        next: "https://www.zhihu.com" + path + "?limit=19&order=default&offset=next%2Boffset",
+        next: "https://www.zhihu.com" + path + "?limit=" + expectedLimit + "&order=" + order + "&offset=next%2Boffset",
       },
     });
   }
@@ -375,15 +385,27 @@ function route(request) {
       comment_count: 7,
     });
   }
-  if (path === "/api/v4/answers/123/comments") {
+  if (path === "/api/v4/comment_v5/answers/123/root_comment" || path === "/api/v4/comment_v5/articles/789/root_comment") {
     if (answerCommentsUnavailable) return { ...json({ error: {} }), status: 403 };
+    const orderBy = url.searchParams.get("order_by") || "score";
     return json({
       data: [
         {
-          id: "c1",
-          content: "<p>同意</p>",
-          created_time: 1700000100,
-          vote_count: 3,
+          id: orderBy === "ts" ? "c_new" : "c1",
+          content: orderBy === "ts"
+            ? '<p>最新评论 <a class="comment_img" href="https://pic1.zhimg.com/comment-pic.jpg">查看图片</a></p>'
+            : "<p>同意</p>",
+          created_time: orderBy === "ts" ? 1700000900 : 1700000100,
+          like_count: orderBy === "ts" ? 1 : 3,
+          child_comment_count: orderBy === "ts" ? 2 : 0,
+          child_comments: orderBy === "ts" && path.includes("/answers/") ? [
+            {
+              id: "c_sub1",
+              author: { id: "u3", url_token: "carol", name: "Carol" },
+              content: "<p>赞同最新评论</p>",
+              created_time: 1700000910,
+            },
+          ] : [],
           author: {
             member: {
               id: "u2",
@@ -393,6 +415,33 @@ function route(request) {
             },
           },
           reply_to_author: { member: { name: "Alice" } },
+        },
+      ],
+      paging: { is_end: true },
+    });
+  }
+  if (path === "/api/v4/comment_v5/comment/c_new/child_comment") {
+    const orderBy = url.searchParams.get("order_by") || "ts";
+    return json({
+      root: {
+        id: "c_new",
+        resource_type: "answer",
+        reply_comment_id: "0",
+        child_comment_count: 2,
+        content: "<p>最新评论</p>",
+        created_time: 1700000900,
+        like_count: 1,
+        author: { id: "u2", url_token: "bob", name: "Bob" },
+      },
+      data: [
+        {
+          id: orderBy === "score" ? "c_sub_top" : "c_sub1",
+          reply_comment_id: "c_new",
+          author: { id: "u3", url_token: "carol", name: "Carol" },
+          reply_to_author: orderBy === "score" ? { name: "Bob" } : undefined,
+          content: orderBy === "score" ? "<p>高赞子评论</p>" : "<p>按时间子评论</p>",
+          created_time: 1700000910,
+          like_count: orderBy === "score" ? 99 : 2,
         },
       ],
       paging: { is_end: true },
@@ -479,6 +528,9 @@ const sandbox = {
     error(value) {
       const error = new Error(value.message?.value || value.message?.fallback || "error");
       error.code = value.code;
+      if (value.retryAfterSeconds !== undefined) error.retryAfterSeconds = value.retryAfterSeconds;
+      if (value.remoteCode !== undefined) error.remoteCode = value.remoteCode;
+      error.wireMessage = value.message;
       return error;
     },
   },
@@ -492,6 +544,7 @@ const manifest = JSON.parse(
   await readFile(new URL("../manifest.json", import.meta.url), "utf8"),
 );
 const services = {
+  "flare.datasource.account-capabilities/v1": plugin.capabilities.accountCapabilities,
   "flare.datasource.timeline/v1": plugin.capabilities.timeline,
   "flare.datasource.article/v1": plugin.capabilities.article,
   "flare.datasource.post/v1": plugin.capabilities.post,
@@ -520,6 +573,9 @@ for (const [capabilityId, declaration] of Object.entries(
 const locale = JSON.parse(
   await readFile(new URL("../locales/zh-Hans.json", import.meta.url), "utf8"),
 );
+const enLocale = JSON.parse(
+  await readFile(new URL("../locales/en.json", import.meta.url), "utf8"),
+);
 const textKeys = [];
 const collectKeys = (value) => {
   if (Array.isArray(value)) {
@@ -531,8 +587,12 @@ const collectKeys = (value) => {
   Object.values(value).forEach(collectKeys);
 };
 collectKeys(manifest);
+for (const [, key] of source.matchAll(/key:\s*"((?:error|contextTab|contextFilter)\.[A-Za-z0-9_.-]+)"/g)) {
+  textKeys.push(key);
+}
 for (const key of textKeys) {
-  assert.equal(typeof locale[key], "string", "missing locale key " + key);
+  assert.equal(typeof locale[key], "string", "missing zh-Hans locale key " + key);
+  assert.equal(typeof enLocale[key], "string", "missing en locale key " + key);
 }
 
 assert.equal(
@@ -602,9 +662,10 @@ const recommend = await plugin.capabilities.timeline.page(
 assert.equal(recommend.items.length, 1);
 assert.equal(recommend.items[0].type, "post");
 assert.equal(recommend.items[0].post.key.id, "answer:123");
-assert.equal(recommend.items[0].post.detailType, "article");
+assert.equal(recommend.items[0].post.detailType, "post");
 assert.deepEqual(Array.from(recommend.items[0].post.sourceLanguages ?? []), ["zh-Hans"]);
 assert.equal(recommend.items[0].post.author.key.id, "u1");
+assert.equal(recommend.items[0].post.authorSubtitle, "开发者");
 assert.equal(recommend.items[0].post.media[0].url, "https://pic1.zhimg.com/cover.jpg");
 assert.equal(recommend.endReached, false);
 const recommendOlder = await plugin.capabilities.timeline.page(
@@ -647,7 +708,7 @@ const hot = await plugin.capabilities.timeline.page(
 );
 assert.equal(hot.items.length, 20);
 assert.equal(hot.items[0].post.key.id, "question:999");
-assert.equal(hot.items[0].post.detailType, "post");
+assert.equal(hot.items[0].post.detailType, "article");
 assert.ok(hot.items[0].post.content.value.startsWith("<b>#1 今天的热门问题</b>"));
 assert.ok(hot.items[0].post.content.value.includes("1234 万热度 · 88 个回答"));
 assert.equal(hot.items[0].post.media[0].url, "https://pic1.zhimg.com/hot.jpg");
@@ -681,13 +742,14 @@ const followingTimeline = await plugin.capabilities.timeline.page(
 );
 assert.equal(followingTimeline.items.length, 2);
 assert.equal(followingTimeline.items[0].post.key.id, "answer:321");
+assert.equal(followingTimeline.items[0].post.authorSubtitle, "");
 assert.equal(
   followingTimeline.items[0].presentation.message.text,
   "赞同了",
 );
 assert.equal(
   followingTimeline.items[0].presentation.message.target.type,
-  "article",
+  "post",
 );
 
 assert.equal(followingTimeline.items[0].presentation.message.actor.displayName, "Dave");
@@ -707,7 +769,7 @@ assert.equal(recommendedFeed.source.iconUrl, "https://pic1.zhimg.com/a.jpg");
 assert.equal(recommendedFeed.source.iconIsAvatar, true);
 assert.equal(recommendedFeed.title, "如何评价 Flutter？");
 assert.match(recommendedFeed.description.value, /7 条评论/);
-assert.equal(recommendedFeed.target.type, "article");
+assert.equal(recommendedFeed.target.type, "post");
 assert.equal(recommendedFeed.target.key.id, "answer:123");
 assert.equal(compact.olderCursor, recommend.olderCursor);
 const compactOlder = await plugin.capabilities.timeline.page({
@@ -741,7 +803,16 @@ const detail = await plugin.capabilities.article.detail(
   context,
 );
 assert.equal(detail.title, "如何评价 Flutter？");
-assert.ok(detail.content.value.startsWith('<p><a href="https://www.zhihu.com/question/456">'));
+assert.ok(detail.content.value.startsWith('<p><a href="https://www.zhihu.com/question/456">在 Flare 查看全部回答</a></p>'));
+assert.equal(detail.blocks?.length, 2);
+assert.deepEqual(JSON.parse(JSON.stringify(detail.blocks?.[0])), {
+  type: "embed",
+  url: "https://www.zhihu.com/question/456",
+  title: "在 Flare 查看全部回答",
+  description: "如何评价 Flutter？",
+});
+assert.equal(detail.blocks?.[1].type, "text");
+assert.ok(detail.blocks?.[1].content.value.includes('<img src="https://pic1.zhimg.com/real.jpg"'));
 assert.ok(detail.content.value.includes('<img src="https://pic1.zhimg.com/real.jpg"'));
 assert.ok(!detail.content.value.includes("<script"));
 assert.equal(detail.coverUrl, undefined);
@@ -764,12 +835,14 @@ const comments = await plugin.capabilities.article.comments(
   context,
 );
 assert.equal(comments.items.length, 2);
-const [questionEntry, answerComment] = comments.items;
-assert.equal(questionEntry.type, "feed");
-assert.equal(questionEntry.feed.title, "在 Flare 查看全部回答");
-assert.equal(questionEntry.feed.target.type, "post");
-assert.equal(questionEntry.feed.target.key.id, "question:456");
+assert.equal(comments.items[0].type, "message");
+assert.equal(comments.items[0].message.target.type, "post");
+assert.equal(comments.items[0].message.target.key.id, "comments:answer:123");
+const [, answerComment] = comments.items;
+assert.equal(answerComment.type, "post");
+assert.equal(answerComment.post.detailType, "post");
 assert.equal(answerComment.post.author.displayName, "Bob");
+assert.equal(answerComment.post.authorSubtitle, "");
 assert.deepEqual(Array.from(answerComment.post.sourceLanguages ?? []), ["zh-Hans"]);
 assert.ok(answerComment.post.content.value.includes("回复 @Alice"));
 assert.equal(comments.endReached, true);
@@ -826,37 +899,35 @@ assert.equal(mutation.relation.following, true);
 const refresh = { direction: "refresh", limit: 20, parameters: {} };
 const older = (cursor) => ({ ...refresh, direction: "older", cursor });
 
-const answerQuestionKey = questionEntry.feed.target.key;
+const answerQuestionKey = { id: "question:456", host: "www.zhihu.com" };
 const linkedQuestion = await plugin.capabilities.post.context({ key: answerQuestionKey, page: refresh }, context);
 assert.equal(linkedQuestion.items[0].post.key.id, "question:456");
-assert.equal(linkedQuestion.items[1].post.detailType, "article");
+assert.equal(linkedQuestion.items[0].post.author, undefined);
+assert.equal(linkedQuestion.items[0].post.sourceChannel.name, "知乎问题");
+assert.ok(linkedQuestion.items[0].post.content.value.includes("<h2><b>今天的热门问题</b></h2>"));
+assert.equal(linkedQuestion.items[1].post.detailType, "post");
 const otherAnswers = await plugin.capabilities.post.context({
   key: answerQuestionKey, page: older(linkedQuestion.olderCursor),
 }, context);
 assert.equal(otherAnswers.items[0].post.key.id, "answer:124");
 const deepLinkQuestion = await plugin.capabilities.post.detail({ key: { ...answerQuestionKey, id: "456" } }, context);
 assert.equal(deepLinkQuestion.post.key.id, "456");
+assert.equal(deepLinkQuestion.post.author, undefined);
 assert.equal(deepLinkQuestion.post.url, "https://www.zhihu.com/question/456");
 
 const answerKey = { id: "answer:123", host: "www.zhihu.com" };
 const singleSlot = await plugin.capabilities.article.comments({ key: answerKey, page: { ...refresh, limit: 1 } }, context);
 assert.equal(singleSlot.items.length, 1);
-assert.equal(singleSlot.items[0].type, "feed");
-assert.equal(singleSlot.olderCursor, "0");
-const commentPage = await plugin.capabilities.article.comments({ key: answerKey, page: older(singleSlot.olderCursor) }, context);
-assert.equal(commentPage.items.length, 1);
-assert.equal(commentPage.items[0].post.author.displayName, "Bob");
-answerCommentsUnavailable = true;
-const questionWithoutComments = await plugin.capabilities.article.comments({ key: answerKey, page: refresh }, context);
-assert.equal(questionWithoutComments.items[0].feed.target.key.id, "question:456");
-answerCommentsUnavailable = false;
+assert.equal(singleSlot.items[0].type, "post");
+assert.equal(singleSlot.items[0].post.author.displayName, "Bob");
+assert.equal(singleSlot.endReached, true);
 
 const pinTimeline = await plugin.capabilities.profile.timeline({
   profile: { id: "abc", host: "www.zhihu.com" }, tabId: "pins", page: refresh, parameters: {},
 }, context);
 const pinPreview = pinTimeline.items[0].post;
 assert.equal(pinPreview.key.id, "pin:" + pinId);
-assert.equal(pinPreview.detailType, "article");
+assert.equal(pinPreview.detailType, "post");
 assert.equal(pinPreview.media[1].previewUrl, "https://pic1.zhimg.com/small.jpg");
 assert.equal(pinPreview.url, pinUrl);
 const pinDetail = await plugin.capabilities.article.detail({ key: pinPreview.key }, context);
@@ -869,9 +940,11 @@ assert.ok(pinDetail.content.value.includes('<figure><img src="https://pic1.zhimg
 assert.ok(pinDetail.content.value.includes('<p>想法全文第一段 <img src="https://pic1.zhimg.com/emoji.png" /></p>'));
 assert.ok(pinDetail.content.value.includes('href="https://www.zhihu.com/question/999"'));
 const pinComments = await plugin.capabilities.article.comments({ key: pinPreview.key, page: refresh }, context);
-assert.equal(pinComments.items[0].post.author.displayName, "Bob");
-assert.equal(pinComments.items[0].post.url, pinUrl);
-assert.equal(pinComments.items[0].post.favouritesCount, 3);
+assert.equal(pinComments.items[0].type, "message");
+assert.equal(pinComments.items[0].message.target.key.id, "comments:pin:" + pinId);
+assert.equal(pinComments.items[1].post.author.displayName, "Bob");
+assert.equal(pinComments.items[1].post.url, pinUrl);
+assert.equal(pinComments.items[1].post.favouritesCount, 3);
 const morePinComments = await plugin.capabilities.article.comments({
   key: pinPreview.key, page: older(pinComments.olderCursor),
 }, context);
@@ -879,13 +952,127 @@ assert.equal(morePinComments.endReached, true);
 assert.ok(morePinComments.items[0].post.content.value.includes("回复 @Alice"));
 
 const questionKey = hot.items[0].post.key;
+const questionArticle = await plugin.capabilities.article.detail({ key: questionKey }, context);
+assert.equal(questionArticle.title, "今天的热门问题");
+assert.equal(questionArticle.author, undefined);
+assert.equal(questionArticle.attribution.siteName, "知乎问题 · 2 个回答 · 962 人关注");
+assert.equal(questionArticle.attribution.byline, "提问者小王 提问");
+assert.ok(questionArticle.content.value.includes("话题：LLM · AI"));
+assert.ok(questionArticle.content.value.includes("问题完整描述"));
+const questionAnswersPage = await plugin.capabilities.article.comments({ key: questionKey, page: refresh }, context);
+assert.equal(questionAnswersPage.items.length, 2);
+assert.equal(questionAnswersPage.items[0].type, "message");
+assert.equal(questionAnswersPage.items[0].message.target.key.id, "question:999");
+assert.equal(questionAnswersPage.items[1].post.key.id, "answer:123");
+assert.equal(questionAnswersPage.items[1].post.detailType, "post");
+assert.equal(questionAnswersPage.items[1].post.content.value, "回答列表摘要");
+const moreQuestionAnswers = await plugin.capabilities.article.comments({
+  key: questionKey, page: older(questionAnswersPage.olderCursor),
+}, context);
+assert.equal(moreQuestionAnswers.items.length, 1);
+assert.equal(moreQuestionAnswers.items[0].post.key.id, "answer:124");
+
+// v2: accountCapabilities.negotiate + Question sorting + Comment sorting + 楼中楼
+const negotiated = await plugin.capabilities.accountCapabilities.negotiate({ currentCapabilities: {} }, context);
+assert.ok(negotiated.capabilities["flare.datasource.post/v1"].includes("contextTabs"));
+assert.ok(negotiated.capabilities["flare.datasource.post/v1"].includes("contextPage"));
+
+const qTabs = await plugin.capabilities.post.contextTabs({ key: questionKey }, context);
+assert.deepEqual(Array.from(qTabs.tabs, (t) => t.id), ["answers"]);
+assert.equal(qTabs.tabs[0].filter.defaultOptionId, "default");
+assert.deepEqual(Array.from(qTabs.tabs[0].filter.options, (o) => o.id), ["default", "updated"]);
+const qUpdated = await plugin.capabilities.post.contextPage(
+  { key: questionKey, tabId: "answers", filterId: "updated", page: refresh },
+  context,
+);
+assert.equal(qUpdated.items.length, 1);
+assert.equal(qUpdated.items[0].post.key.id, "answer:125");
+
+const commentsKey = { id: "comments:answer:123", host: "www.zhihu.com" };
+const commentsDetail = await plugin.capabilities.post.detail({ key: commentsKey }, context);
+assert.equal(commentsDetail.post.key.id, "comments:answer:123");
+const nativeAnswerKey = recommend.items[0].post.key;
+const nativeAnswer = await plugin.capabilities.post.detail({ key: nativeAnswerKey }, context);
+assert.equal(nativeAnswer.post.key.id, nativeAnswerKey.id);
+assert.match(nativeAnswer.post.content.value, /^<h2><a href="https:\/\/www\.zhihu\.com\/question\/456">/);
+assert.ok(nativeAnswer.post.content.value.includes('<img src="https://pic1.zhimg.com/real.jpg"'));
+assert.doesNotMatch(nativeAnswer.post.content.value, /在 Flare 查看全部回答/);
+assert.equal(nativeAnswer.presentation?.message, undefined);
+const cTabs = await plugin.capabilities.post.contextTabs({ key: nativeAnswerKey }, context);
+for (const key of [articleDetail.key, pinPreview.key, commentsKey]) {
+  const tabs = await plugin.capabilities.post.contextTabs({ key }, context);
+  assert.deepEqual(Array.from(tabs.tabs, (t) => t.id), ["comments"]);
+  assert.equal(tabs.tabs[0].filter.defaultOptionId, "score");
+}
+const nativePin = await plugin.capabilities.post.detail({ key: pinPreview.key }, context);
+assert.match(nativePin.post.content.value, /想法全文最后一段/);
+const defaultComments = await plugin.capabilities.post.contextPage(
+  { key: nativeAnswerKey, tabId: "comments", page: refresh },
+  context,
+);
+assert.equal(defaultComments.items[0].post.key.id, "comment:c1");
+assert.deepEqual(Array.from(cTabs.tabs, (t) => t.id), ["comments"]);
+assert.equal(cTabs.tabs[0].filter.defaultOptionId, "score");
+assert.deepEqual(Array.from(cTabs.tabs[0].filter.options, (o) => o.id), ["score", "ts"]);
+const newestComments = await plugin.capabilities.post.contextPage(
+  { key: nativeAnswerKey, tabId: "comments", filterId: "ts", page: refresh },
+  context,
+);
+assert.equal(newestComments.items.length, 1);
+const newestComment = newestComments.items[0].post;
+assert.equal(newestComment.key.id, "comment:c_new");
+assert.equal(newestComment.detailType, "post");
+assert.equal(newestComment.repliesCount, 2);
+assert.equal(newestComment.media[0].url, "https://pic1.zhimg.com/comment-pic.jpg");
+assert.doesNotMatch(newestComment.content.value, /<blockquote>/);
+assert.equal(newestComments.items[0].presentation.message, undefined);
+const preview = newestComments.items[0].presentation.quotes[0];
+assert.match(preview.content.value, /<blockquote><b>Carol<\/b>: 赞同最新评论<br>查看 2 条回复 ›<\/blockquote>/);
+const articleComments = await plugin.capabilities.post.contextPage(
+  { key: articleDetail.key, tabId: "comments", filterId: "ts", page: refresh },
+  context,
+);
+assert.match(articleComments.items[0].presentation.quotes[0].content.value, /<b>Carol<\/b>: 按时间子评论<br>查看 2 条回复 ›/);
+
+// Opening nested replies does not replace the original comment row in the Host cache.
+const subTarget = preview.target;
+assert.equal(subTarget.type, "post");
+assert.equal(subTarget.key.id, "comment-replies:c_new");
+assert.equal(newestComment.target.key.id, subTarget.key.id);
+const subDetail = await plugin.capabilities.post.detail({ key: subTarget.key }, context);
+assert.equal(subDetail.post.key.id, subTarget.key.id);
+assert.ok(!subDetail.post.content.value.includes("<blockquote>"));
+const subTabs = await plugin.capabilities.post.contextTabs({ key: subTarget.key }, context);
+assert.deepEqual(Array.from(subTabs.tabs, (t) => t.id), ["replies"]);
+assert.equal(subTabs.tabs[0].filter.defaultOptionId, "ts");
+assert.deepEqual(Array.from(subTabs.tabs[0].filter.options, (o) => o.id), ["ts", "score"]);
+const subByTs = await plugin.capabilities.post.contextPage(
+  { key: subTarget.key, tabId: "replies", filterId: "ts", page: refresh },
+  context,
+);
+assert.equal(subByTs.items[0].post.key.id, "comment:c_sub1");
+const subByScore = await plugin.capabilities.post.contextPage(
+  { key: subTarget.key, tabId: "replies", filterId: "score", page: refresh },
+  context,
+);
+assert.equal(subByScore.items[0].post.key.id, "comment:c_sub_top");
+assert.ok(subByScore.items[0].post.content.value.includes("回复 @Bob"));
+// Leaf child comment hides contextTabs
+const leafSubTabs = await plugin.capabilities.post.contextTabs({ key: subByScore.items[0].post.key }, context);
+assert.deepEqual(Array.from(leafSubTabs.tabs), []);
+
 const question = await plugin.capabilities.post.detail({ key: questionKey }, context);
+assert.equal(question.post.author, undefined);
+assert.equal(question.post.sourceChannel.name, "知乎问题");
+assert.ok(question.post.content.value.includes("<h2><b>今天的热门问题</b></h2>"));
+assert.ok(question.post.content.value.includes("提问者小王 提问"));
 assert.ok(question.post.content.value.includes("问题完整描述"));
 const longQuestion = await plugin.capabilities.post.detail({ key: hot.items[2].post.key }, context);
 assert.equal(longQuestion.post.url, "https://www.zhihu.com/question/" + longQuestionId);
 const questionPage = await plugin.capabilities.post.context({ key: questionKey, page: refresh }, context);
 assert.equal(questionPage.items[0].post.key.id, questionKey.id);
-assert.equal(questionPage.items[1].post.detailType, "article");
+assert.equal(questionPage.items[0].post.author, undefined);
+assert.equal(questionPage.items[1].post.detailType, "post");
 assert.equal(questionPage.items[1].post.url, "https://www.zhihu.com/question/999/answer/123");
 assert.equal(questionPage.items[1].post.content.value, "回答列表摘要");
 const moreQuestion = await plugin.capabilities.post.context({
@@ -906,7 +1093,7 @@ assert.equal(collection.items[1].post.key.id, "article:789");
 
 const notifications = await plugin.capabilities.notification.page({ filterId: "all", page: refresh }, context);
 const [firstNotice, secondNotice] = notifications.items;
-assert.equal(firstNotice.message.target.type, "article");
+assert.equal(firstNotice.message.target.type, "post");
 assert.equal(firstNotice.message.target.key.id, "pin:" + pinId);
 assert.ok(firstNotice.message.text.includes("通知里的评论"));
 assert.notEqual(firstNotice.message.key.id, secondNotice.message.key.id);
@@ -945,7 +1132,7 @@ const published = await plugin.capabilities.compose.publish({
   ...compose, text: "新想法 & 测试\n第二段",
 }, context);
 assert.equal(published.post.key.id, "pin:" + pinId);
-assert.equal(published.post.detailType, "article");
+assert.equal(published.post.detailType, "post");
 const publishedComment = await plugin.capabilities.compose.publish({
   ...compose, text: "<测试评论>", replyTo: pinPreview.key,
 }, context);
@@ -954,5 +1141,87 @@ assert.equal(publishedComment.post.replyTo.id, pinPreview.key.id);
 await assert.rejects(plugin.capabilities.compose.publish({
   ...compose, text: "不支持附件", assets: [{ handle: "asset" }],
 }, context), { code: "Unsupported" });
+
+overrideRoute = (request) => {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/api/v4/articles/901") {
+    return json({
+      id: "901",
+      title: "标题 &mdash; &#x27;Test&#x27; &amp;lt;tag&amp;gt;",
+      author: { id: "u1", url_token: "alice", name: "Alice" },
+      content:
+        '<p><a href="javascript:alert(1)">xss</a>' +
+        '<a href="mailto:user@example.com">mail</a>' +
+        '<a href="https://user:pass@example.com/secret">cred</a>' +
+        '<a href="https://link.zhihu.com/?target=javascript%3Aalert(1)">bad-redirect</a>' +
+        '<a href="https://link.zhihu.com/?target=http%3A%2F%2Fexample.com%2Fa%3Fb%3D1">ok-redirect</a>' +
+        '<a href="/question/999">rel</a></p>',
+      created: 1700000500,
+    });
+  }
+  if (pathname === "/api/v3/feed/topstory/recommend") {
+    return json({
+      data: [{
+        type: "feed_group",
+        list: [1, 2, 3].map((n) => ({
+          type: "feed",
+          target: { type: "answer", id: String(910 + n), question: { title: "问题 " + n }, excerpt: "摘要" },
+        })),
+      }],
+      paging: { is_end: true },
+    });
+  }
+  if (pathname === "/api/v4/pins/" + pinId + "/voters/up") {
+    return json({ is_liked: true, like_count: 99 });
+  }
+  if (pathname === "/api/v4/search/hot_search") {
+    return { status: 429, headers: { "Retry-After": ["45"] }, body: "" };
+  }
+  if (pathname === "/api/v4/notifications/v2/recent") {
+    return { status: 403, headers: {}, body: JSON.stringify({ error: { code: 101, message: "用户未登录" } }) };
+  }
+  if (pathname === "/api/v4/collections/456/items") {
+    return { status: 404, headers: {}, body: "{}" };
+  }
+  return null;
+};
+
+const sanitizedArticle = await plugin.capabilities.article.detail(
+  { key: { id: "article:901", host: "www.zhihu.com" } },
+  context,
+);
+assert.equal(sanitizedArticle.title, "标题 \u2014 'Test' &lt;tag&gt;");
+assert.ok(!sanitizedArticle.content.value.includes("javascript:"));
+assert.ok(!sanitizedArticle.content.value.includes("mailto:"));
+assert.ok(!sanitizedArticle.content.value.includes("user:pass@"));
+assert.ok(sanitizedArticle.content.value.includes('href="https://example.com/a?b=1"'));
+assert.ok(sanitizedArticle.content.value.includes('href="https://www.zhihu.com/question/999"'));
+assert.ok(sanitizedArticle.content.value.includes(">xss</a>"));
+
+const groupedRecommend = await plugin.capabilities.timeline.page(
+  { timelineId: "recommend", page: { direction: "refresh", limit: 2, parameters: {} }, parameters: {} },
+  context,
+);
+assert.equal(groupedRecommend.items.length, 3);
+
+const pinLikeFallback = await plugin.capabilities.post.mutate(
+  { key: pinPreview.key, action: "Favourite", parameters: {} },
+  context,
+);
+assert.equal(pinLikeFallback.post.favouritesCount, 99);
+
+await assert.rejects(
+  plugin.capabilities.search.discoverHashtags({ query: "", page: refresh }, context),
+  (err) => err.code === "RateLimited" && err.retryAfterSeconds === 45,
+);
+await assert.rejects(
+  plugin.capabilities.notification.page({ filterId: "all", page: refresh }, context),
+  (err) => err.code === "AuthenticationRequired",
+);
+await assert.rejects(
+  plugin.capabilities.timeline.page({ timelineId: "collection-456", page: refresh, parameters: {} }, context),
+  (err) => err.code === "NotFound",
+);
+overrideRoute = null;
 
 console.log("zhihu plugin tests passed");

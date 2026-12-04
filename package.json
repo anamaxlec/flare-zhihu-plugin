@@ -11,7 +11,7 @@
   },
   "devDependencies": {
     "esbuild": "0.28.2",
-    "flare-plugin-sdk": "0.1.0-beta.10",
+    "flare-plugin-sdk": "^0.1.0-beta.11",
     "typescript": "6.0.3"
   }
 }

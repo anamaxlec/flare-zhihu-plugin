@@ -1,3 +1,4 @@
+const ACCOUNT_CAPABILITIES_CAPABILITY = "flare.datasource.account-capabilities/v1";
 const TIMELINE_CAPABILITY = "flare.datasource.timeline/v1";
 const ARTICLE_CAPABILITY = "flare.datasource.article/v1";
 const POST_CAPABILITY = "flare.datasource.post/v1";
@@ -7,6 +8,25 @@ const SEARCH_CAPABILITY = "flare.datasource.search/v1";
 const COMPOSE_CAPABILITY = "flare.datasource.compose/v1";
 const PROFILE_CAPABILITY = "flare.datasource.profile/v1";
 const RELATION_CAPABILITY = "flare.datasource.relation/v1";
+
+const ACCOUNT_CAPABILITIES: Record<string, string[]> = {
+  [ACCOUNT_CAPABILITIES_CAPABILITY]: ["negotiate"],
+  [TIMELINE_CAPABILITY]: ["page"],
+  [ARTICLE_CAPABILITY]: ["detail", "comments"],
+  [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage", "mutate"],
+  [TAB_CATALOG_CAPABILITY]: ["page"],
+  [NOTIFICATION_CAPABILITY]: ["page"],
+  [SEARCH_CAPABILITY]: ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
+  [COMPOSE_CAPABILITY]: ["publish"],
+  [PROFILE_CAPABILITY]: [
+    "byId",
+    "byHandle",
+    "timeline",
+    "following",
+    "followers",
+  ],
+  [RELATION_CAPABILITY]: ["state", "mutate"],
+};
 
 const ZHIHU_HOST = "www.zhihu.com";
 const ZHIHU_ORIGIN = "https://www.zhihu.com";
@@ -19,17 +39,38 @@ const ANSWER_DETAIL_INCLUDE =
   "content,excerpt,voteup_count,comment_count,question.title,question.id,author.name,author.url_token,author.avatar_url,author.headline,created_time,updated_time";
 const ARTICLE_DETAIL_INCLUDE =
   "content,excerpt,voteup_count,comment_count,author.name,author.url_token,author.avatar_url,author.headline,created,updated,image_url";
-const QUESTION_DETAIL_INCLUDE = "detail,excerpt,author,answer_count,created,created_time";
+const QUESTION_DETAIL_INCLUDE =
+  "detail,excerpt,author,answer_count,follower_count,visit_count,topics,created,created_time,updated_time";
 const RECOMMEND_PATH = "/api/v3/feed/topstory/recommend";
 const PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 20;
 const PREVIEW_LENGTH = 144;
 const COMPOSE_LENGTH = 1000;
 const URL_TOKEN_CACHE = new Map<string, string>();
+const COMMENT_CONTEXT = new Map<string, ArticleRef>();
+const CHILD_COMMENT_INFO = new Map<string, { isChild: boolean; childCount?: number }>();
+
+function rememberCommentContext(commentId: string, ref: ArticleRef): void {
+  if (!commentId || ref.id === "0") return;
+  if (COMMENT_CONTEXT.size >= 500) {
+    const oldest = COMMENT_CONTEXT.keys().next().value;
+    if (oldest !== undefined) COMMENT_CONTEXT.delete(oldest);
+  }
+  COMMENT_CONTEXT.set(commentId, ref);
+}
+
+function rememberChildCommentInfo(commentId: string, isChild: boolean, childCount?: number): void {
+  if (!commentId) return;
+  if (CHILD_COMMENT_INFO.size >= 500) {
+    const oldest = CHILD_COMMENT_INFO.keys().next().value;
+    if (oldest !== undefined) CHILD_COMMENT_INFO.delete(oldest);
+  }
+  CHILD_COMMENT_INFO.set(commentId, { isChild, childCount });
+}
 
 type JsonObject = Record<string, unknown>;
 type ZhihuCookie = { name: string; value: string };
-type ArticleKind = "answer" | "article" | "pin";
+type ArticleKind = "answer" | "article" | "pin" | "question";
 type ArticleRef = { kind: ArticleKind; id: string };
 type AuthState = { cookies: ZhihuCookie[]; dc0: string; xsrf: string };
 
@@ -79,7 +120,7 @@ defineFlareSocialPlugin({
           return { type: "pending" };
         }
         if (response.status < 200 || response.status >= 300) {
-          fail("Remote", "知乎拒绝了登录校验请求");
+          fail("Remote", "error.loginVerifyRejected", "知乎拒绝了登录校验请求");
         }
         const root = parseJsonObject(response.body);
         if (!root || asObject(root.error) || root.user_type === "guest") {
@@ -108,33 +149,23 @@ defineFlareSocialPlugin({
               avatarUrl: normalizeMediaUrl(text(root.avatar_url)),
               url: "https://www.zhihu.com/people/" + encodeURIComponent(urlToken || userId),
             },
-            capabilities: {
-              [TIMELINE_CAPABILITY]: ["page"],
-              [ARTICLE_CAPABILITY]: ["detail", "comments"],
-              [POST_CAPABILITY]: ["detail", "context", "mutate"],
-              [TAB_CATALOG_CAPABILITY]: ["page"],
-              [NOTIFICATION_CAPABILITY]: ["page"],
-              [SEARCH_CAPABILITY]: ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
-              [COMPOSE_CAPABILITY]: ["publish"],
-              [PROFILE_CAPABILITY]: [
-                "byId",
-                "byHandle",
-                "timeline",
-                "following",
-                "followers",
-              ],
-              [RELATION_CAPABILITY]: ["state", "mutate"],
-            },
+            capabilities: ACCOUNT_CAPABILITIES,
           },
         };
       },
     },
   },
   capabilities: {
+    accountCapabilities: {
+      async negotiate() {
+        await readAuth();
+        return { capabilities: ACCOUNT_CAPABILITIES };
+      },
+    },
     timeline: {
       async page(request, context) {
         if (request.page.direction === "newer") {
-          fail("Unsupported", "知乎时间线不支持更新方向的分页");
+          fail("Unsupported", "error.timelineNewerUnsupported", "知乎时间线不支持更新方向的分页");
         }
         if (request.timelineId === "recommend" || request.timelineId === "recommend-compact") {
           const result = await loadRecommend(request.page, context);
@@ -149,7 +180,7 @@ defineFlareSocialPlugin({
         }
         const collection = /^collection-(\d+)$/.exec(request.timelineId);
         if (collection) return loadCollection(collection[1], request.page, context);
-        fail("Unsupported", "未知的知乎时间线：" + request.timelineId);
+        fail("Unsupported", "error.timelineUnknown", "未知的知乎时间线：{id}", { id: request.timelineId });
       },
     },
     tabCatalog: {
@@ -201,37 +232,163 @@ defineFlareSocialPlugin({
     },
     post: {
       async detail(request, context) {
+        const commentsRef = parseCommentsKey(request.key.id);
+        if (commentsRef) {
+          const post = await loadContentPost(commentsRef, context, false);
+          return {
+            post: {
+              ...post,
+              key: request.key,
+              media: undefined,
+              target: { type: "article", key: { id: commentsRef.kind + ":" + commentsRef.id, host: accountHost(context) } },
+            },
+          };
+        }
+        const commentId = parseCommentKey(request.key.id);
+        if (commentId) {
+          return { post: await loadCommentPost(commentId, request.key, context) };
+        }
         const ref = parseArticleKey(request.key.id);
-        if (ref) return { post: await loadContentPost(ref, context) };
+        if (ref && ref.kind !== "question") return { post: await loadContentPost(ref, context) };
         return { post: await loadQuestionPost(request.key.id, context) };
       },
+      async contextTabs(request) {
+        if (contentCommentsRef(request.key.id)) {
+          return {
+            tabs: [{
+              id: "comments",
+              title: { key: "contextTab.comments", fallback: "Comments" },
+              filter: {
+                defaultOptionId: "score",
+                options: [
+                  { id: "score", title: { key: "contextFilter.score", fallback: "Default" } },
+                  { id: "ts", title: { key: "contextFilter.ts", fallback: "Newest" } },
+                ],
+              },
+            }],
+            replyTabId: "comments",
+          };
+        }
+        const commentId = parseCommentKey(request.key.id);
+        if (commentId) {
+          const info = CHILD_COMMENT_INFO.get(commentId);
+          if (info?.isChild || info?.childCount === 0) {
+            return { tabs: [] };
+          }
+          return {
+            tabs: [{
+              id: "replies",
+              title: { key: "contextTab.replies", fallback: "Replies" },
+              filter: {
+                defaultOptionId: "ts",
+                options: [
+                  { id: "ts", title: { key: "contextFilter.childTs", fallback: "Default" } },
+                  { id: "score", title: { key: "contextFilter.childScore", fallback: "Top" } },
+                ],
+              },
+            }],
+          };
+        }
+        if (/^(?:question:)?\d+$/.test(request.key.id)) {
+          return {
+            tabs: [{
+              id: "answers",
+              title: { key: "contextTab.answers", fallback: "Answers" },
+              filter: {
+                defaultOptionId: "default",
+                options: [
+                  { id: "default", title: { key: "contextFilter.default", fallback: "Default" } },
+                  { id: "updated", title: { key: "contextFilter.updated", fallback: "Newest" } },
+                ],
+              },
+            }],
+          };
+        }
+        return { tabs: [] };
+      },
+      async contextPage(request, context) {
+        const commentsRef = contentCommentsRef(request.key.id);
+        if (commentsRef) {
+          const orderBy = request.filterId === "ts" ? "ts" : "score";
+          return loadRootComments(commentsRef, request.page, context, orderBy);
+        }
+        const commentId = parseCommentKey(request.key.id);
+        if (commentId) {
+          const orderBy = request.filterId === "score" ? "score" : "ts";
+          return loadChildComments(commentId, orderBy, request.page, context);
+        }
+        if (/^(?:question:)?\d+$/.test(request.key.id)) {
+          const order = request.filterId === "updated" ? "updated" : "default";
+          return loadQuestionAnswers(request.key.id, request.page, context, false, order);
+        }
+        return { items: [], endReached: true };
+      },
       async context(request, context) {
-        return loadQuestionAnswers(request.key.id, request.page, context);
+        const ref = contentCommentsRef(request.key.id);
+        if (ref) return loadRootComments(ref, request.page, context);
+        const commentId = parseCommentKey(request.key.id);
+        if (commentId) {
+          const info = CHILD_COMMENT_INFO.get(commentId);
+          if (info?.isChild || info?.childCount === 0) return { items: [], endReached: true };
+          return loadChildComments(commentId, "ts", request.page, context);
+        }
+        return loadQuestionAnswers(request.key.id, request.page, context, true);
       },
       async mutate(request, context) {
-        const ref = parseArticleKey(request.key.id);
-        if (!ref || (request.action !== "Favourite" && request.action !== "Unfavourite")) {
-          fail("Unsupported", "这条知乎内容不支持此操作");
+        const commentsRef = parseCommentsKey(request.key.id);
+        const ref = parseArticleKey(request.key.id) ?? commentsRef;
+        if (!ref || ref.kind === "question" || (request.action !== "Favourite" && request.action !== "Unfavourite")) {
+          fail("Unsupported", "error.postActionUnsupported", "这条知乎内容不支持此操作");
         }
-        return mutateVote(ref, request.action === "Favourite", context);
+        const result = await mutateVote(ref, request.action === "Favourite", context, !commentsRef);
+        if (result.type !== "updatedPost") return result;
+        if (commentsRef) {
+          return {
+            type: "updatedPost",
+            post: {
+              ...result.post,
+              key: request.key,
+              media: undefined,
+              target: { type: "article", key: { id: commentsRef.kind + ":" + commentsRef.id, host: accountHost(context) } },
+            },
+          };
+        }
+        return { type: "updatedPost", post: { ...result.post, key: request.key } };
       },
     },
     article: {
       async detail(request, context) {
         const ref = parseArticleKey(request.key.id);
-        if (!ref) fail("NotFound", "无法识别这条知乎内容");
+        if (!ref) fail("NotFound", "error.contentInvalidId", "无法识别这条知乎内容");
+        if (ref.kind === "question") return loadQuestionArticle(ref.id, request.key, context);
         const root = await loadContent(ref, context);
         if (ref.kind === "pin") return mapPinDetail(root, request.key, ref.id, context);
         return mapArticleDetail(ref, root, request.key, context);
       },
       async comments(request, context) {
         const ref = parseArticleKey(request.key.id);
-        if (!ref) fail("NotFound", "无法识别这条知乎内容");
-        if (request.page.direction === "newer") {
-          fail("Unsupported", "知乎评论不支持更新方向的分页");
+        if (!ref) fail("NotFound", "error.contentInvalidId", "无法识别这条知乎内容");
+        if (ref.kind === "question") {
+          const result = await loadQuestionAnswers(ref.id, request.page, context, false);
+          if (request.page.direction === "refresh" && request.page.limit > 1 && result.items?.length) {
+            const chinese = context.locale.toLowerCase().startsWith("zh");
+            result.items.unshift({
+              type: "message",
+              message: {
+                key: { id: "answers-entry:" + ref.id, host: accountHost(context) },
+                createdAt: nowIso(),
+                icon: "List",
+                text: chinese ? "按默认 / 最新排序查看全部回答 ›" : "Sort & view all answers ›",
+                target: { type: "post", key: { id: "question:" + ref.id, host: accountHost(context) } },
+              },
+            });
+          }
+          return result;
         }
-        if (ref.kind === "pin") return loadPinComments(ref, request.page, context);
-        return loadArticleComments(ref, request.page, context);
+        if (request.page.direction === "newer") {
+          fail("Unsupported", "error.commentsNewerUnsupported", "知乎评论不支持更新方向的分页");
+        }
+        return loadRootComments(ref, request.page, context, "score", true);
       },
     },
     profile: {
@@ -241,7 +398,7 @@ defineFlareSocialPlugin({
       },
       async byHandle(request, context) {
         const handle = request.handle.trim();
-        if (!handle) fail("NotFound", "知乎用户名不能为空");
+        if (!handle) fail("NotFound", "error.handleEmpty", "知乎用户名不能为空");
         const member = await fetchMember(handle, context);
         const id = memberIdOf(member) || handle;
         return mapMemberProfile(member, id, context);
@@ -249,10 +406,10 @@ defineFlareSocialPlugin({
       async timeline(request, context) {
         const tabId = request.tabId || "answers";
         if (tabId !== "answers" && tabId !== "articles" && tabId !== "pins") {
-          fail("Unsupported", "未知的知乎个人页标签：" + tabId);
+          fail("Unsupported", "error.profileTabUnknown", "未知的知乎个人页标签：{tab}", { tab: tabId });
         }
         if (request.page.direction === "newer") {
-          fail("Unsupported", "知乎个人页不支持更新方向的分页");
+          fail("Unsupported", "error.profileNewerUnsupported", "知乎个人页不支持更新方向的分页");
         }
         const offset = parseOffset(request.page);
         const limit = clampLimit(request.page.limit);
@@ -295,7 +452,7 @@ defineFlareSocialPlugin({
       },
       async mutate(request, context) {
         if (request.action !== "Follow" && request.action !== "Unfollow") {
-          fail("Unsupported", "知乎只支持关注和取消关注");
+          fail("Unsupported", "error.relationUnsupported", "知乎只支持关注和取消关注");
         }
         const path =
           "/api/v4/members/" + encodeURIComponent(request.key.id) + "/followers";
@@ -319,25 +476,47 @@ async function loadContent(ref: ArticleRef, context: PluginInvocationContextV1):
   const include = ref.kind === "pin" ? "topics" :
     (ref.kind === "answer" ? ANSWER_DETAIL_INCLUDE : ARTICLE_DETAIL_INCLUDE) + ",reaction,relationship.voting";
   const root = await apiGet(contentEndpoint(ref) + "?include=" + include, context, true);
-  if (!root || root.is_deleted === true) fail("NotFound", "这条知乎内容不存在或已被删除");
+  if (!root || root.is_deleted === true) fail("NotFound", "error.contentNotFound", "这条知乎内容不存在或已被删除");
   return root;
 }
 
-async function loadContentPost(ref: ArticleRef, context: PluginInvocationContextV1): Promise<PostV1> {
+async function loadContentPost(
+  ref: ArticleRef,
+  context: PluginInvocationContextV1,
+  full = true,
+): Promise<PostV1> {
   const root = { ...await loadContent(ref, context), id: ref.id };
   const post = ref.kind === "pin" ? mapPinPreview(root, context) :
     ref.kind === "answer" ? mapAnswerPreview(root, undefined, context) :
     mapArticlePreview(root, undefined, context);
-  if (!post) fail("InvalidResponse", "知乎内容资料不完整");
-  return post;
+  if (!post) fail("InvalidResponse", "error.contentIncomplete", "知乎内容资料不完整");
+  if (!full) return post;
+
+  const article = ref.kind === "pin"
+    ? mapPinDetail(root, post.key, ref.id, context)
+    : mapArticleDetail(ref, root, post.key, context, false);
+  const title = ref.kind === "pin" ? pinTitle(root) : article.title;
+  const questionId = ref.kind === "answer" ? answerQuestionId(root) : undefined;
+  const heading = questionId
+    ? '<a href="' + ZHIHU_ORIGIN + '/question/' + questionId + '">' + escapeHtml(title) + "</a>"
+    : escapeHtml(title);
+  const content = (heading ? "<h2>" + heading + "</h2>" : "") + article.content.value;
+  return {
+    ...post,
+    content: { format: "html", value: content },
+    sourceLanguages: zhihuSourceLanguages(title, stripTags(article.content.value)),
+    media: imageMedia(article.coverUrl ?? "", post.key.id + "-cover"),
+    mediaClickPolicy: "openMedia",
+  };
 }
 
 async function mutateVote(
   ref: ArticleRef,
   active: boolean,
   context: PluginInvocationContextV1,
+  full: boolean,
 ): Promise<PostMutationResultV1> {
-  const post = await loadContentPost(ref, context);
+  const post = await loadContentPost(ref, context, full);
   if (post.actions?.[0]?.active === active) return { type: "updatedPost", post };
   const endpoint = contentEndpoint(ref) + "/voters";
   const response = ref.kind === "pin"
@@ -345,7 +524,9 @@ async function mutateVote(
     : await apiPost(endpoint, ref.kind === "answer"
       ? { type: active ? "up" : "neutral" }
       : { voting: active ? 1 : 0 }, context);
-  const count = numberOrUndefined(response?.liked_count ?? response?.voteup_count) ?? post.favouritesCount;
+  const count = numberOrUndefined(
+    response?.liked_count ?? response?.like_count ?? response?.reaction_count ?? response?.voteup_count,
+  ) ?? post.favouritesCount;
   const confirmed = typeof response?.is_liked === "boolean" ? response.is_liked : active;
   const actions = voteActions(confirmed, count) ?? [];
   const reply = post.actions?.find(({ action }) => action === "Reply");
@@ -376,27 +557,34 @@ async function publishContent(
 ): Promise<ComposeResultV1> {
   const body = request.text.trim();
   if (!body || body.length > COMPOSE_LENGTH) {
-    fail("Validation", "知乎内容需要 1 至 " + COMPOSE_LENGTH + " 个字符");
+    fail("Validation", "error.composeLength", "知乎内容需要 1 至 {max} 个字符", { max: COMPOSE_LENGTH });
   }
   if (request.assets.length || request.poll || request.sensitive || request.spoilerText ||
       request.visibility !== "public" || request.languages.length) {
-    fail("Unsupported", "知乎插件目前支持公开发布纯文字");
+    fail("Unsupported", "error.composeTextOnly", "知乎插件目前支持公开发布纯文字");
   }
   const html = body.split(/\r?\n/).map((line) => "<p>" + escapeHtml(line) + "</p>").join("");
   if (request.replyTo) {
-    const ref = parseArticleKey(request.replyTo.id);
-    if (!ref || request.replyTo.host !== accountHost(context)) {
-      fail("Unsupported", "只支持评论知乎回答、文章和想法");
+    const commentReplyId = parseCommentKey(request.replyTo.id);
+    const ref = parseArticleKey(request.replyTo.id) ??
+      parseCommentsKey(request.replyTo.id) ??
+      (commentReplyId ? COMMENT_CONTEXT.get(commentReplyId) : undefined);
+    if (!ref || ref.kind === "question" || request.replyTo.host !== accountHost(context)) {
+      fail("Unsupported", "error.composeReplyUnsupported", "只支持评论知乎回答、文章和想法");
     }
     const endpoint = "/api/v4/comment_v5/" + ref.kind + "s/" + ref.id + "/comment";
-    const response = await apiPost(endpoint, { content: html }, context);
-    const post = mapComment(response, ref, context);
-    if (!post) fail("InvalidResponse", "知乎没有返回已发送的评论");
+    const response = await apiPost(
+      endpoint,
+      commentReplyId ? { content: html, reply_comment_id: commentReplyId } : { content: html },
+      context,
+    );
+    const post = mapComment(response, ref, context, false, Boolean(commentReplyId));
+    if (!post) fail("InvalidResponse", "error.commentNotReturned", "知乎没有返回已发送的评论");
     return { post: { ...post, replyTo: request.replyTo } };
   }
 
   const auth = await readAuth();
-  if (!auth.xsrf) fail("AuthenticationRequired", "发布想法需要重新登录知乎");
+  if (!auth.xsrf) fail("AuthenticationRequired", "error.publishLoginRequired", "发布想法需要重新登录知乎");
   const response = await apiPost("/api/v4/content/publish", {
     action: "pin",
     data: {
@@ -408,19 +596,19 @@ async function publishContent(
     },
   }, context);
   if (response.message !== "success") {
-    fail("Remote", text(response.toast_message) || "知乎未确认发布想法");
+    failRemoteMessage("Remote", text(response.toast_message), "error.publishUnconfirmed", "知乎未确认发布想法");
   }
   const rawResult = asObject(response.data)?.result;
   const result = asObject(rawResult) ?? parseJsonObject(text(rawResult));
   const id = numericId(asObject(result?.publish)?.id ?? result?.id);
-  if (!id) fail("InvalidResponse", "知乎已确认发布，但未返回有效的想法 ID，请先刷新查看");
+  if (!id) fail("InvalidResponse", "error.publishMissingId", "知乎已确认发布，但未返回有效的想法 ID，请先刷新查看");
   return {
     post: {
       key: { id: "pin:" + id, host: accountHost(context) },
       createdAt: nowIso(),
       content: { format: "html", value: html },
       sourceLanguages: zhihuSourceLanguages(body),
-      detailType: "article",
+      detailType: "post",
       url: ZHIHU_ORIGIN + "/pin/" + id,
     },
   };
@@ -434,72 +622,93 @@ function articleVoteState(target: JsonObject): boolean | undefined {
   return undefined;
 }
 
-async function loadArticleComments(
-  ref: ArticleRef,
-  page: PageRequestV1,
-  context: PluginInvocationContextV1,
-): Promise<PageV1<TimelineItemV1>> {
-  const offset = parseOffset(page);
-  const limit = clampLimit(page.limit);
-  const isAnswerStart = ref.kind === "answer" && page.direction === "refresh";
-  const commentLimit = isAnswerStart ? Math.max(1, limit - 1) : limit;
-  const plural = ref.kind === "answer" ? "answers" : "articles";
-  const [commentsResponse, answerResponse] = await Promise.allSettled([
-    apiGet("/api/v4/" + plural + "/" + encodeURIComponent(ref.id) +
-      "/comments?limit=" + commentLimit + "&offset=" + offset, context),
-    isAnswerStart
-      ? apiGet("/api/v4/answers/" + encodeURIComponent(ref.id) + "?include=question.id,question.title,created_time",
-        context, true)
-      : undefined,
-  ]);
-  const answer = answerResponse.status === "fulfilled" ? answerResponse.value : undefined;
-  const question = answer ? answerQuestionLink(answer, context) : undefined;
-  if (commentsResponse.status === "rejected") {
-    if (question) return { items: [question], endReached: false, olderCursor: "0" };
-    throw commentsResponse.reason;
-  }
-  const root = commentsResponse.value;
-  const comments: TimelineItemV1[] = asArray(root.data).flatMap((value) => {
-    const post = mapComment(value, ref, context);
-    return post ? [{ type: "post" as const, post }] : [];
-  });
-  const result = pageFromOffset(root, offset, commentLimit, comments);
-  if (question && limit === 1) {
-    const hasComments = comments.length > 0 || !result.endReached;
-    return { items: [question], endReached: !hasComments, olderCursor: hasComments ? "0" : undefined };
-  }
-  if (question) comments.unshift(question);
-  return result;
-}
-
 function answerQuestionId(answer: JsonObject): string | undefined {
   const question = asObject(answer.question);
   return numericId(question?.id_str) ?? numericId(question?.id) ?? numericId(answer.question_id);
 }
 
-function answerQuestionLink(answer: JsonObject, context: PluginInvocationContextV1): TimelineItemV1 | undefined {
-  const id = answerQuestionId(answer);
-  if (!id) return undefined;
-  const chinese = context.locale.toLowerCase().startsWith("zh");
-  const title = text(asObject(answer.question)?.title).trim();
-  return {
-    type: "feed",
-    feed: {
-      url: ZHIHU_ORIGIN + "/question/" + id,
-      createdAt: isoFromTimestamp(answer.created_time) ?? nowIso(),
-      source: { name: chinese ? "知乎问题" : "Zhihu Question" },
-      title: chinese ? "在 Flare 查看全部回答" : "See all answers in Flare",
-      description: title ? { format: "plain", value: title } : undefined,
-      target: { type: "post", key: { id: "question:" + id, host: accountHost(context) } },
-      sourceLanguages: chinese ? ["zh-Hans"] : undefined,
-    },
-  };
-}
-
 function questionIdFromKey(key: string): string {
   const id = /^(?:question:)?(\d+)$/.exec(key)?.[1];
-  if (!id) fail("NotFound", "无法识别这个知乎问题");
+  if (!id) fail("NotFound", "error.questionInvalidId", "无法识别这个知乎问题");
   return id;
+}
+
+function questionTopics(question: JsonObject): string[] {
+  const topics: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of asArray(question.topics)) {
+    const name = decodeEntities(text(asObject(entry)?.name)).replace(/[\r\n\t]+/g, " ").trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      topics.push(name);
+    }
+  }
+  return topics;
+}
+
+function questionStatsParts(question: JsonObject, context: PluginInvocationContextV1): string[] {
+  const chinese = context.locale.toLowerCase().startsWith("zh");
+  const parts: string[] = [];
+  const answerCount = numberOrUndefined(question.answer_count);
+  if (answerCount !== undefined) {
+    parts.push(String(answerCount) + (chinese ? " 个回答" : (answerCount === 1 ? " answer" : " answers")));
+  }
+  const followerCount = numberOrUndefined(question.follower_count);
+  if (followerCount !== undefined) {
+    parts.push(String(followerCount) + (chinese ? " 人关注" : (followerCount === 1 ? " follower" : " followers")));
+  }
+  return parts;
+}
+
+function questionAskerByline(question: JsonObject, context: PluginInvocationContextV1): string | undefined {
+  const chinese = context.locale.toLowerCase().startsWith("zh");
+  const asker = sanitizeSingleLine(decodeEntities(text(asObject(question.author)?.name)), 120);
+  if (!asker) return undefined;
+  return chinese ? asker + " 提问" : "Asked by " + asker;
+}
+
+async function fetchQuestion(id: string, context: PluginInvocationContextV1): Promise<JsonObject> {
+  const question = await apiGet(
+    "/api/v4/questions/" + id + "?include=" + QUESTION_DETAIL_INCLUDE,
+    context,
+    true,
+  );
+  if (!question) fail("NotFound", "error.questionNotFound", "这个知乎问题不存在或已被删除");
+  return question;
+}
+
+async function loadQuestionArticle(
+  id: string,
+  key: EntityKeyV1,
+  context: PluginInvocationContextV1,
+): Promise<ArticleV1> {
+  const chinese = context.locale.toLowerCase().startsWith("zh");
+  const question = await fetchQuestion(id, context);
+  const title = decodeEntities(text(question.title) || text(question.name)).trim() ||
+    (chinese ? "知乎问题" : "Zhihu Question");
+  const detailRaw = text(question.detail) || text(question.excerpt);
+  const detailHtml = detailRaw.trim() ? cleanHtml(detailRaw, true).trim() : "";
+  const topics = questionTopics(question);
+  const topicsHtml = topics.length
+    ? "<p><small>" + escapeHtml((chinese ? "话题：" : "Topics: ") + topics.join(" · ")) + "</small></p>"
+    : "";
+  const bodyHtml = [topicsHtml, detailHtml && detailHtml !== " " ? detailHtml : ""].filter(Boolean).join("\n");
+  const stats = questionStatsParts(question, context);
+  const siteName = sanitizeSingleLine([chinese ? "知乎问题" : "Zhihu Question", ...stats].join(" · "));
+  const byline = questionAskerByline(question, context);
+  const createdAt = isoFromTimestamp(question.created ?? question.created_time ?? question.updated_time);
+  return {
+    key,
+    title,
+    attribution: {
+      siteName,
+      ...(byline ? { byline } : {}),
+    },
+    ...(createdAt ? { createdAt } : {}),
+    content: { format: "html", value: bodyHtml || " " },
+    url: ZHIHU_ORIGIN + "/question/" + encodeURIComponent(id),
+    ...(bodyHtml ? { blocks: [{ type: "text", content: { format: "html", value: bodyHtml } }] } : {}),
+  } as ArticleV1;
 }
 
 async function loadQuestionPost(
@@ -507,14 +716,9 @@ async function loadQuestionPost(
   context: PluginInvocationContextV1,
 ): Promise<PostV1> {
   const id = questionIdFromKey(keyId);
-  const question = await apiGet(
-    "/api/v4/questions/" + id + "?include=" + QUESTION_DETAIL_INCLUDE,
-    context,
-    true,
-  );
-  if (!question) fail("NotFound", "这个知乎问题不存在或已被删除");
+  const question = await fetchQuestion(id, context);
   const post = mapQuestionPreview({ ...question, id }, context, undefined, undefined, true);
-  if (!post) fail("InvalidResponse", "知乎问题资料不完整");
+  if (!post) fail("InvalidResponse", "error.questionIncomplete", "知乎问题资料不完整");
   return { ...post, key: { ...post.key, id: keyId } };
 }
 
@@ -522,18 +726,20 @@ async function loadQuestionAnswers(
   keyId: string,
   page: PageRequestV1,
   context: PluginInvocationContextV1,
+  includeRootQuestion: boolean,
+  order: "default" | "updated" = "default",
 ): Promise<PageV1<TimelineItemV1>> {
-  if (page.direction === "newer") fail("Unsupported", "知乎问题不支持更新方向的分页");
+  if (page.direction === "newer") fail("Unsupported", "error.questionNewerUnsupported", "知乎问题不支持更新方向的分页");
   const id = questionIdFromKey(keyId);
   const limit = clampLimit(page.limit);
-  const refresh = page.direction === "refresh";
+  const refresh = includeRootQuestion && page.direction === "refresh";
   const answerLimit = refresh ? limit - 1 : limit;
   if (answerLimit === 0) {
     const post = await loadQuestionPost(keyId, context);
     return { items: [{ type: "post", post }], olderCursor: "0", endReached: false };
   }
   const endpoint = "/api/v4/questions/" + id + "/feeds";
-  const path = pagedPath(endpoint, "?limit=" + answerLimit + "&order=default", page);
+  const path = pagedPath(endpoint, "?limit=" + answerLimit + "&order=" + order, page);
   const [root, response] = await Promise.all([
     refresh ? loadQuestionPost(keyId, context) : undefined,
     apiGet(path, context),
@@ -550,29 +756,111 @@ async function loadQuestionAnswers(
   return pageFromNextUrl(response, endpoint, path, items);
 }
 
-async function loadPinComments(
+async function loadRootComments(
   ref: ArticleRef,
   page: PageRequestV1,
   context: PluginInvocationContextV1,
+  orderBy: "score" | "ts" = "score",
+  includeSortBanner = false,
 ): Promise<PageV1<TimelineItemV1>> {
-  const endpoint = "/api/v4/comment_v5/pins/" + ref.id + "/root_comment";
-  const path = pagedPath(endpoint, "?order_by=score&limit=" + clampLimit(page.limit), page);
+  if (page.direction === "newer") {
+    fail("Unsupported", "error.commentsNewerUnsupported", "知乎评论不支持更新方向的分页");
+  }
+  const endpoint = "/api/v4/comment_v5/" + ref.kind + "s/" + ref.id + "/root_comment";
+  const path = pagedPath(endpoint, "?order_by=" + orderBy + "&limit=" + clampLimit(page.limit), page);
   const root = await apiGet(path, context);
+  const comments = asArray(root.data).map(asObject).filter((comment) => comment !== undefined);
+  // Some root-comment responses include only the reply count. Fetch previews near
+  // the top of the page without adding a request for every comment.
+  const missingPreviews = comments.filter((comment) =>
+    !asArray(comment.child_comments).length && (numberOrUndefined(comment.child_comment_count) ?? 0) > 0 &&
+    text(comment.id).trim(),
+  ).slice(0, 4);
+  const previews = new Map(await Promise.all(missingPreviews.map(async (comment) => {
+    const id = text(comment.id).trim();
+    const response = await apiGet(childCommentEndpoint(id) + "?order_by=ts&limit=2", context, true)
+      .catch(() => undefined);
+    return [id, asArray(response?.data)] as const;
+  })));
+  const items = comments.flatMap((comment) => {
+    const post = mapComment(comment, ref, context);
+    if (!post) return [];
+    const children = previews.get(text(comment.id).trim()) ?? asArray(comment.child_comments);
+    return [commentItem(post, children, context)];
+  });
+  if (includeSortBanner && page.direction === "refresh" && page.limit > 1 && items.length > 0) {
+    const chinese = context.locale.toLowerCase().startsWith("zh");
+    items.unshift({
+      type: "message",
+      message: {
+        key: { id: "comments-entry:" + ref.kind + ":" + ref.id, host: accountHost(context) },
+        createdAt: nowIso(),
+        icon: "Messages",
+        text: chinese ? "按默认 / 最新排序查看全部评论 ›" : "Sort & view all comments ›",
+        target: { type: "post", key: { id: "comments:" + ref.kind + ":" + ref.id, host: accountHost(context) } },
+      },
+    });
+  }
+  return pageFromNextUrl(root, endpoint, path, items);
+}
+
+function childCommentEndpoint(commentId: string): string {
+  return "/api/v4/comment_v5/comment/" + encodeURIComponent(commentId) + "/child_comment";
+}
+
+async function loadChildComments(
+  commentId: string,
+  orderBy: "ts" | "score",
+  page: PageRequestV1,
+  context: PluginInvocationContextV1,
+): Promise<PageV1<TimelineItemV1>> {
+  if (page.direction === "newer") {
+    fail("Unsupported", "error.commentsNewerUnsupported", "知乎评论不支持更新方向的分页");
+  }
+  const endpoint = childCommentEndpoint(commentId);
+  const path = pagedPath(endpoint, "?order_by=" + orderBy + "&limit=" + clampLimit(page.limit), page);
+  const root = await apiGet(path, context);
+  const parentRef = COMMENT_CONTEXT.get(commentId) ?? inferCommentArticleRef(asObject(root.root));
   const items: TimelineItemV1[] = [];
   for (const value of asArray(root.data)) {
-    const item = mapComment(value, ref, context);
+    const item = mapComment(value, parentRef, context, false, true);
     if (item) items.push({ type: "post", post: item });
   }
   return pageFromNextUrl(root, endpoint, path, items);
+}
+
+async function loadCommentPost(
+  commentId: string,
+  key: EntityKeyV1,
+  context: PluginInvocationContextV1,
+): Promise<PostV1> {
+  const endpoint = childCommentEndpoint(commentId);
+  const response = await apiGet(endpoint + "?order_by=ts&limit=1", context, true);
+  const rootComment = asObject(response?.root);
+  if (!rootComment) {
+    fail("NotFound", "error.commentNotFound", "这条知乎评论不存在或已被删除");
+  }
+  const ref = COMMENT_CONTEXT.get(commentId) ?? inferCommentArticleRef(rootComment);
+  const replyCommentId = text(rootComment.reply_comment_id).trim();
+  const isChild = Boolean(replyCommentId && replyCommentId !== "0");
+  const post = mapComment(rootComment, ref, context, key.id.startsWith("comment:"), isChild);
+  if (!post) fail("NotFound", "error.commentNotFound", "这条知乎评论不存在或已被删除");
+  return { ...post, key };
+}
+
+function inferCommentArticleRef(comment: JsonObject | undefined): ArticleRef {
+  const resourceType = text(comment?.resource_type).trim();
+  const kind: ArticleKind = resourceType === "article" || resourceType === "pin" ? resourceType : "answer";
+  return { kind, id: "0" };
 }
 
 async function loadCollectionTabs(
   page: PageRequestV1,
   context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineSectionV1>> {
-  if (page.direction === "newer") fail("Unsupported", "知乎收藏夹不支持更新方向的分页");
+  if (page.direction === "newer") fail("Unsupported", "error.collectionNewerUnsupported", "知乎收藏夹不支持更新方向的分页");
   await readAuth();
-  if (!context.accountId) fail("AuthenticationRequired", "请先登录知乎");
+  if (!context.accountId) fail("AuthenticationRequired", "error.loginRequired", "请先登录知乎");
   const member = await memberSubresourceId(context.accountId, context);
   const endpoint = "/api/v4/people/" + encodeURIComponent(member) + "/collections";
   const path = pagedPath(endpoint, "?limit=" + clampLimit(page.limit) + "&offset=0", page);
@@ -581,7 +869,7 @@ async function loadCollectionTabs(
   for (const value of asArray(root.data)) {
     const collection = asObject(value);
     const id = numericId(collection?.id);
-    const title = text(collection?.title).trim();
+    const title = decodeEntities(text(collection?.title)).trim();
     if (!id || !title) continue;
     items.push({ id: "collection-" + id, title: { value: title }, icon: "Bookmark" });
   }
@@ -598,7 +886,7 @@ async function loadCollection(
   page: PageRequestV1,
   context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineItemV1>> {
-  if (page.direction === "newer") fail("Unsupported", "知乎收藏夹不支持更新方向的分页");
+  if (page.direction === "newer") fail("Unsupported", "error.collectionNewerUnsupported", "知乎收藏夹不支持更新方向的分页");
   const endpoint = "/api/v4/collections/" + id + "/items";
   const path = pagedPath(endpoint, "?limit=" + clampLimit(page.limit) + "&offset=0", page);
   const root = await apiGet(path, context);
@@ -614,7 +902,8 @@ async function loadNotifications(
   page: PageRequestV1,
   context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineItemV1>> {
-  if (page.direction === "newer") fail("Unsupported", "知乎通知不支持更新方向的分页");
+  if (page.direction === "newer") fail("Unsupported", "error.notificationNewerUnsupported", "知乎通知不支持更新方向的分页");
+  const chinese = context.locale.toLowerCase().startsWith("zh");
   const endpoint = "/api/v4/notifications/v2/recent";
   const path = pagedPath(endpoint, "?limit=" + clampLimit(page.limit) + "&entry_name=all&offset=0", page);
   const root = await apiGet(path, context);
@@ -629,8 +918,8 @@ async function loadNotifications(
     const actor = mapAuthor(actors[0], context);
     const names = actors.map((entry) => text(asObject(entry)?.name).trim()).filter(Boolean);
     const summary = actor
-      ? (names.length > 1 ? "等 " + names.length + " 人" : "")
-      : names.join("、");
+      ? (names.length > 1 ? (chinese ? "等 " + names.length + " 人" : "and " + (names.length - 1) + " others") : "")
+      : names.join(chinese ? "、" : ", ");
     const target = asObject(content.target);
     const comment = asObject(event?.target);
     const body = [
@@ -659,13 +948,13 @@ function zhihuNavigationTarget(raw: string, context: PluginInvocationContextV1):
   if (!url) return undefined;
   const host = accountHost(context);
   const answer = /^https:\/\/www\.zhihu\.com\/(?:question\/\d+\/)?answer\/(\d+)(?:[/?#]|$)/.exec(url)?.[1];
-  if (answer) return { type: "article", key: { id: "answer:" + answer, host } };
+  if (answer) return { type: "post", key: { id: "answer:" + answer, host } };
   const pin = /^https:\/\/www\.zhihu\.com\/pin\/(\d+)(?:[/?#]|$)/.exec(url)?.[1];
-  if (pin) return { type: "article", key: { id: "pin:" + pin, host } };
+  if (pin) return { type: "post", key: { id: "pin:" + pin, host } };
   const article = /^https:\/\/zhuanlan\.zhihu\.com\/p\/(\d+)(?:[/?#]|$)/.exec(url)?.[1];
-  if (article) return { type: "article", key: { id: "article:" + article, host } };
+  if (article) return { type: "post", key: { id: "article:" + article, host } };
   const question = /^https:\/\/www\.zhihu\.com\/question\/(\d+)(?:[/?#]|$)/.exec(url)?.[1];
-  if (question) return { type: "post", key: { id: "question:" + question, host } };
+  if (question) return { type: "article", key: { id: "question:" + question, host } };
   const profile = /^https:\/\/www\.zhihu\.com\/people\/([\w-]+)(?:[/?#]|$)/.exec(url)?.[1];
   if (profile) return { type: "profile", key: { id: profile, host } };
   return { type: "link", url };
@@ -703,7 +992,7 @@ async function loadSearch<T>(
 function pagedPath(endpoint: string, query: string, page: PageRequestV1): string {
   if (page.direction === "refresh" || page.cursor === "0") return endpoint + query;
   const path = nextPathForEndpoint(endpoint, page.cursor);
-  if (!path) fail("Validation", "知乎分页游标无效");
+  if (!path) fail("Validation", "error.cursorInvalid", "分页游标无效");
   return path;
 }
 
@@ -720,7 +1009,8 @@ function pageFromNextUrl<T>(
 ): PageV1<T> {
   const paging = asObject(root.paging);
   const next = nextPathForEndpoint(endpoint, paging?.next);
-  const olderCursor = paging?.is_end !== true && next !== currentPath ? next : undefined;
+  const hasData = asArray(root.data).length > 0;
+  const olderCursor = hasData && paging?.is_end !== true && next !== currentPath ? next : undefined;
   return { items, olderCursor, endReached: olderCursor === undefined };
 }
 
@@ -734,10 +1024,10 @@ async function loadRecommend(
       ? recommendPagePath(page.cursor ?? "", limit)
       : RECOMMEND_PATH + "?limit=" + String(limit);
   if (!path) {
-    fail("Validation", "推荐流分页游标无效");
+    fail("Validation", "error.recommendCursorInvalid", "推荐流分页游标无效");
   }
   const root = await apiGet(path, context);
-  const items = mapFeedItems(asArray(root.data), context).slice(0, limit);
+  const items = mapFeedItems(asArray(root.data), context).slice(0, 200);
   const paging = asObject(root.paging);
   const next = text(paging?.next).trim();
   const nextPath = recommendPagePath(next, limit);
@@ -832,7 +1122,7 @@ async function loadFollowing(
   let path = "/api/v3/moments?limit=" + String(limit);
   if (offset > 0) path += "&offset=" + String(offset);
   const root = await apiGet(path, context);
-  const items = mapMomentItems(asArray(root.data), context).slice(0, limit);
+  const items = mapMomentItems(asArray(root.data), context).slice(0, 200);
   const paging = asObject(root.paging);
   const next = nextOffsetFromUrl(paging?.next);
   const endReached = boolOr(paging?.is_end, next === undefined);
@@ -850,7 +1140,7 @@ async function loadPeople(
   context: PluginInvocationContextV1,
 ): Promise<PageV1<ProfileV1>> {
   if (page.direction === "newer") {
-    fail("Unsupported", "知乎关注列表不支持更新方向的分页");
+    fail("Unsupported", "error.followListNewerUnsupported", "知乎关注列表不支持更新方向的分页");
   }
   const offset = parseOffset(page);
   const limit = clampLimit(page.limit);
@@ -949,7 +1239,7 @@ function mapAnswerPreview(
   if (!/^\d+$/.test(id)) return undefined;
   const question = asObject(target.question);
   const questionId = text(question?.id).trim();
-  const title = showQuestionTitle ? text(question?.title).trim() : "";
+  const title = showQuestionTitle ? decodeEntities(text(question?.title)).trim() : "";
   const body = text(target.content);
   const excerpt = previewText(body) || previewText(text(target.excerpt));
   const keyId = "answer:" + id;
@@ -957,6 +1247,7 @@ function mapAnswerPreview(
   return {
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
+    authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
       createdAtOverride ??
       isoFromTimestamp(target.created_time ?? target.updated_time) ??
@@ -968,7 +1259,8 @@ function mapAnswerPreview(
     sourceLanguages: zhihuSourceLanguages(title, excerpt),
     media: imageMedia(thumbnail || text(target.thumbnail) || text(target.cover_url), keyId + "-cover") ??
       previewImage(body, keyId),
-    detailType: "article",
+    detailType: "post",
+    mediaClickPolicy: "openTarget",
     url: questionId
       ? "https://www.zhihu.com/question/" +
         encodeURIComponent(questionId) +
@@ -978,7 +1270,7 @@ function mapAnswerPreview(
     favouritesCount: voteCount,
     actions: contentActions(target, articleVoteState(target), voteCount),
     repliesCount: numberOrUndefined(target.comment_count),
-  };
+  } as PostV1;
 }
 
 function mapArticlePreview(
@@ -989,7 +1281,7 @@ function mapArticlePreview(
 ): PostV1 | undefined {
   const id = text(target.id).trim();
   if (!/^\d+$/.test(id)) return undefined;
-  const title = text(target.title).trim();
+  const title = decodeEntities(text(target.title)).trim();
   const body = text(target.content);
   const excerpt = previewText(body) || previewText(text(target.excerpt));
   const keyId = "article:" + id;
@@ -997,6 +1289,7 @@ function mapArticlePreview(
   return {
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
+    authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
       createdAtOverride ??
       isoFromTimestamp(
@@ -1012,12 +1305,13 @@ function mapArticlePreview(
       imageMedia(thumbnail, keyId + "-cover") ??
       imageMedia(text(target.image_url), keyId + "-cover") ??
       previewImage(body, keyId),
-    detailType: "article",
+    detailType: "post",
+    mediaClickPolicy: "openTarget",
     url: "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(id),
     favouritesCount: voteCount,
     actions: contentActions(target, articleVoteState(target), voteCount),
     repliesCount: numberOrUndefined(target.comment_count),
-  };
+  } as PostV1;
 }
 
 function mapPinPreview(
@@ -1036,17 +1330,19 @@ function mapPinPreview(
   return {
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
+    authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
       isoFromTimestamp(target.created ?? target.created_time) ?? nowIso(),
     content: { format: "html", value: titleAndBody(title, excerpt) },
     sourceLanguages: zhihuSourceLanguages(title, excerpt),
     media: pinMedia(target, keyId),
-    detailType: "article",
+    detailType: "post",
+    mediaClickPolicy: "openTarget",
     url: ZHIHU_ORIGIN + "/pin/" + id,
     favouritesCount: voteCount,
     actions: contentActions(target, typeof liked === "boolean" ? liked : undefined, voteCount),
     repliesCount: numberOrUndefined(target.comment_count),
-  };
+  } as PostV1;
 }
 
 function mapQuestionPreview(
@@ -1057,35 +1353,52 @@ function mapQuestionPreview(
   full = false,
 ): PostV1 | undefined {
   const id = numericId(target.id_str) ?? numericId(target.id);
-  const title = text(target.title).trim() || text(target.name).trim();
+  const title = decodeEntities(text(target.title) || text(target.name)).trim();
   if (!id || !title) return undefined;
+  const chinese = context.locale.toLowerCase().startsWith("zh");
   const detail = text(target.detail) || text(target.excerpt);
   const excerpt = previewText(detail);
   const heading = rank === undefined ? title : "#" + String(rank) + " " + title;
   const answerCount = numberOrUndefined(target.answer_count);
-  const answerUnit = context.locale.toLowerCase().startsWith("zh")
+  const answerUnit = chinese
     ? " 个回答"
     : (answerCount === 1 ? " answer" : " answers");
   const answers = answerCount === undefined ? "" : String(answerCount) + answerUnit;
   const metadata = [hotText, answers].filter(Boolean).join(" · ");
   const body = [metadata, excerpt === title ? "" : excerpt].filter(Boolean).join("\n");
-  const content = full
-    ? "<p><b>" + escapeHtml(title) + "</b></p>" +
-      (metadata ? "<p>" + escapeHtml(metadata) + "</p>" : "") + cleanHtml(detail, true)
-    : titleAndBody(heading, body);
+  let content: string;
+  if (full) {
+    const stats = questionStatsParts(target, context);
+    const askerByline = questionAskerByline(target, context);
+    const fullMeta = [...stats, askerByline].filter(Boolean).join(" · ");
+    const topics = questionTopics(target);
+    const topicsHtml = topics.length
+      ? "<p><small>" + escapeHtml((chinese ? "话题：" : "Topics: ") + topics.join(" · ")) + "</small></p>"
+      : "";
+    const detailHtml = detail.trim() ? cleanHtml(detail, true).trim() : "";
+    content = [
+      "<h2><b>" + escapeHtml(title) + "</b></h2>",
+      fullMeta ? "<p><small>" + escapeHtml(fullMeta) + "</small></p>" : "",
+      topicsHtml,
+      detailHtml && detailHtml !== " " ? detailHtml : "",
+    ].filter(Boolean).join("\n");
+  } else {
+    content = titleAndBody(heading, body);
+  }
   return {
     key: { id: "question:" + id, host: accountHost(context) },
-    author: full ? mapAuthor(target.author, context) : undefined,
     createdAt:
-      isoFromTimestamp(target.created ?? target.created_time) ?? nowIso(),
+      isoFromTimestamp(target.created ?? target.created_time ?? target.updated_time) ?? nowIso(),
     content: {
       format: "html",
       value: content,
     },
     sourceLanguages: zhihuSourceLanguages(title, excerpt),
     media: imageMedia(text(target.thumbnail), "question:" + id + "-cover"),
-    detailType: "post",
+    detailType: full ? "post" : "article",
     url: "https://www.zhihu.com/question/" + encodeURIComponent(id),
+    repliesCount: answerCount,
+    ...(full ? { sourceChannel: { id: "zhihu-question", name: chinese ? "知乎问题" : "Zhihu Question" } } : {}),
   };
 }
 
@@ -1095,7 +1408,7 @@ function mapVideoPreview(
 ): PostV1 | undefined {
   const id = text(target.id).trim();
   if (!id) return undefined;
-  const title = text(target.title).trim();
+  const title = decodeEntities(text(target.title)).trim();
   const excerpt = stripTags(
     text(target.description) || text(target.excerpt),
   ).trim();
@@ -1240,20 +1553,22 @@ function mapArticleDetail(
   root: JsonObject,
   key: EntityKeyV1,
   context: PluginInvocationContextV1,
+  includeQuestionLink = true,
 ): ArticleV1 {
+  const chinese = context.locale.toLowerCase().startsWith("zh");
   const title =
     ref.kind === "answer"
-      ? text(asObject(root.question)?.title).trim() || "知乎回答"
-      : text(root.title).trim() || "知乎文章";
+      ? decodeEntities(text(asObject(root.question)?.title)).trim() || (chinese ? "知乎回答" : "Zhihu Answer")
+      : decodeEntities(text(root.title)).trim() || (chinese ? "知乎文章" : "Zhihu Article");
   const content = cleanHtml(text(root.content) || text(root.excerpt), true);
   const coverUrl = normalizeMediaUrl(text(root.image_url));
   const coverInBody = coverUrl !== undefined &&
     content.includes('<img src="' + escapeAttribute(coverUrl) + '"');
   const questionId = ref.kind === "answer" ? answerQuestionId(root) : undefined;
-  const questionLink = questionId
-    ? '<p><a href="' + ZHIHU_ORIGIN + '/question/' + questionId + '">' +
-      (context.locale.toLowerCase().startsWith("zh") ? "在知乎查看全部回答" : "See all answers on Zhihu") +
-      "</a></p>"
+  const questionUrl = includeQuestionLink && questionId ? ZHIHU_ORIGIN + "/question/" + encodeURIComponent(questionId) : undefined;
+  const seeAllTitle = chinese ? "在 Flare 查看全部回答" : "See all answers in Flare";
+  const questionLink = questionUrl
+    ? '<p><a href="' + questionUrl + '">' + seeAllTitle + "</a></p>"
     : "";
   const url =
     ref.kind === "answer"
@@ -1268,6 +1583,17 @@ function mapArticleDetail(
     isoFromTimestamp(
       root.created_time ?? root.updated_time ?? root.created ?? root.updated,
     ) ?? nowIso();
+  const blocks = questionUrl
+    ? [
+      {
+        type: "embed",
+        url: questionUrl,
+        title: seeAllTitle,
+        description: title,
+      },
+      ...(content.trim() ? [{ type: "text", content: { format: "html", value: content } }] : []),
+    ]
+    : undefined;
   return {
     key,
     title,
@@ -1276,7 +1602,8 @@ function mapArticleDetail(
     content: { format: "html", value: questionLink + content },
     url,
     coverUrl: coverInBody ? undefined : coverUrl,
-  };
+    ...(blocks ? { blocks } : {}),
+  } as ArticleV1;
 }
 
 function mapPinDetail(
@@ -1307,7 +1634,7 @@ function mapPinDetail(
       const url = normalizeLinkUrl(text(item.url));
       if (url && !links.has(url) && !main.includes('href="' + escapeAttribute(url) + '"')) {
         links.add(url);
-        const title = text(item.title).trim() || url;
+        const title = decodeEntities(text(item.title)).trim() || url;
         parts.push('<p><a href="' + escapeAttribute(url) + '">' + escapeHtml(title) + "</a></p>");
       }
     }
@@ -1323,39 +1650,140 @@ function mapPinDetail(
   };
 }
 
+function extractCommentImages(rawHtml: string, id: string): MediaV1[] | undefined {
+  const media: MediaV1[] = [];
+  const seen = new Set<string>();
+  for (const [tag] of rawHtml.matchAll(/<a\b[^>]*>/gi)) {
+    const cls = attribute(tag, "class");
+    if (!/\bcomment_(?:img|gif)\b/i.test(cls)) continue;
+    const raw = attribute(tag, "data-original") || attribute(tag, "href");
+    const url = normalizeMediaUrl(raw);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    media.push({
+      id: "comment:" + id + "-m" + media.length,
+      type: /\.gif(?:[?#]|$)/i.test(url) ? "gif" : "image",
+      url,
+    });
+    if (media.length === 9) break;
+  }
+  return media.length ? media : undefined;
+}
+
+function childCommentLines(children: unknown[], chinese: boolean): string[] {
+  const lines: string[] = [];
+  for (const entry of children.slice(0, 2)) {
+    const child = asObject(entry);
+    if (!child) continue;
+    const childAuthorObj = asObject(asObject(child.author)?.member) ?? asObject(child.author);
+    const authorName = text(childAuthorObj?.name).trim() || (chinese ? "知乎用户" : "Zhihu user");
+    const replyAuthor = asObject(child.reply_to_author);
+    const replyToName = text((asObject(replyAuthor?.member) ?? replyAuthor)?.name).trim();
+    const plain = stripTags(text(child.content).replace(/<br\s*\/?>/gi, " ")).replace(/\s+/g, " ").trim();
+    const chars = Array.from(plain);
+    const snippet = chars.slice(0, 60).join("") + (chars.length > 60 ? "…" : "");
+    const speaker = replyToName
+      ? "<b>" + escapeHtml(authorName) + "</b> " + (chinese ? "回复 " : "to ") + "<b>" + escapeHtml(replyToName) + "</b>"
+      : "<b>" + escapeHtml(authorName) + "</b>";
+    lines.push(speaker + (snippet ? ": " + escapeHtml(snippet) : ""));
+  }
+  return lines;
+}
+
+function commentItem(post: PostV1, children: unknown[], context: PluginInvocationContextV1): TimelineItemV1 {
+  const count = post.repliesCount;
+  if (!post.target || !count) return { type: "post", post };
+  const chinese = context.locale.toLowerCase().startsWith("zh");
+  const lines = childCommentLines(children, chinese);
+  lines.push(chinese ? "查看 " + count + " 条回复 ›" : (count === 1 ? "View 1 reply ›" : "View " + count + " replies ›"));
+  const content = "<blockquote>" + lines.join("<br>") + "</blockquote>";
+  return {
+    type: "post",
+    post,
+    presentation: {
+      quotes: [{
+        key: { id: "comment-preview:" + post.key.id, host: post.key.host },
+        createdAt: post.createdAt,
+        content: { format: "html", value: content },
+        target: post.target,
+        sourceLanguages: zhihuSourceLanguages(stripTags(content)),
+      }],
+    },
+  };
+}
+
 function mapComment(
   value: unknown,
   ref: ArticleRef,
   context: PluginInvocationContextV1,
+  linkToReplies = true,
+  isChild = false,
 ): PostV1 | undefined {
   const comment = asObject(value);
   if (!comment) return undefined;
   const id = text(comment.id).trim();
   if (!id) return undefined;
+  rememberCommentContext(id, ref);
+  const childCount = numberOrUndefined(comment.child_comment_count) ?? (asArray(comment.child_comments).length || undefined);
+  rememberChildCommentInfo(id, isChild, isChild ? 0 : childCount);
   const authorObject =
     asObject(asObject(comment.author)?.member) ?? asObject(comment.author);
   const replyAuthor = asObject(comment.reply_to_author);
   const replyTo = text((asObject(replyAuthor?.member) ?? replyAuthor)?.name).trim();
-  const body = cleanHtml(text(comment.content));
+  const rawContent = text(comment.content);
+  const media = extractCommentImages(rawContent, id);
+  const strippedContent = media
+    ? rawContent.replace(/<a\b[^>]*class=["'][^"']*\bcomment_(?:img|gif)\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, "")
+    : rawContent;
+  const body = cleanHtml(strippedContent);
+  const chinese = context.locale.toLowerCase().startsWith("zh");
   const prefix = replyTo
-    ? "<p>回复 @" + escapeHtml(replyTo) + "：</p>"
+    ? (chinese ? "<p>回复 @" + escapeHtml(replyTo) + "：</p>" : "<p>Reply to @" + escapeHtml(replyTo) + ":</p>")
     : "";
+  const mainHtml = (prefix + body).trim() || " ";
   const url =
     ref.kind === "answer"
       ? "https://www.zhihu.com/answer/" + encodeURIComponent(ref.id)
       : ref.kind === "pin"
         ? ZHIHU_ORIGIN + "/pin/" + ref.id
         : "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(ref.id);
+  const tags = [
+    ...asArray(comment.comment_tag),
+    ...asArray(comment.author_tag),
+  ].map((entry) => text(asObject(entry)?.text).trim()).filter(Boolean);
+  const tagText = [...new Set(tags)].join(" · ");
+  const target: NavigationTargetV1 | undefined = linkToReplies && !isChild && childCount
+    ? { type: "post", key: { id: "comment-replies:" + id, host: accountHost(context) } }
+    : undefined;
   return {
     key: { id: "comment:" + id, host: accountHost(context) },
     author: mapAuthor(authorObject, context),
+    authorSubtitle: authorSubtitleOf(authorObject, tagText || undefined),
     createdAt: isoFromTimestamp(comment.created_time) ?? nowIso(),
-    content: { format: "html", value: prefix + body || " " },
+    content: { format: "html", value: mainHtml },
     sourceLanguages: zhihuSourceLanguages(stripTags(body)),
-    detailType: "link",
+    media,
+    detailType: "post",
+    target,
     url,
     favouritesCount: numberOrUndefined(comment.vote_count ?? comment.like_count),
-  };
+    repliesCount: isChild ? undefined : childCount,
+  } as PostV1;
+}
+
+function sanitizeSingleLine(value: string, maxLength = 1024): string {
+  const clean = value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const chars = Array.from(clean);
+  if (chars.length <= maxLength) return clean;
+  return chars.slice(0, Math.max(1, maxLength - 1)).join("").trimEnd() + "…";
+}
+
+function authorSubtitleOf(value: unknown, extra?: string): string {
+  const author = asObject(value);
+  const headline = sanitizeSingleLine(stripTags(text(author?.headline)).trim(), 80);
+  const note = extra ? sanitizeSingleLine(extra, 40) : "";
+  return [note, headline].filter(Boolean).join(" · ");
 }
 
 function mapMemberProfile(
@@ -1432,8 +1860,8 @@ async function fetchMember(
     context,
     true,
   );
-  if (!member) fail("NotFound", "知乎用户不存在");
-  if (!memberIdOf(member)) fail("InvalidResponse", "知乎用户资料不完整");
+  if (!member) fail("NotFound", "error.userNotFound", "知乎用户不存在");
+  if (!memberIdOf(member)) fail("InvalidResponse", "error.userIncomplete", "知乎用户资料不完整");
   return member;
 }
 
@@ -1467,7 +1895,7 @@ async function apiGet(
   allowNotFound = false,
 ): Promise<JsonObject> {
   const result = await apiRequest("GET", path, undefined, context, allowNotFound);
-  if (!result) fail("NotFound", "知乎内容不存在");
+  if (!result) fail("NotFound", "error.notFound", "知乎内容不存在");
   return result;
 }
 
@@ -1477,7 +1905,7 @@ async function apiPost(
   context: PluginInvocationContextV1,
 ): Promise<JsonObject> {
   const result = await apiRequest("POST", path, body, context, false);
-  if (!result) fail("Remote", "知乎没有返回结果");
+  if (!result) fail("Remote", "error.emptyResult", "知乎没有返回结果");
   return result;
 }
 
@@ -1497,42 +1925,66 @@ async function apiRequest(
     body: body === undefined ? undefined : { type: "json", value: body as JsonValue },
   });
   if (response.status === 401) {
-    fail("AuthenticationRequired", "知乎登录已过期，请重新登录");
+    fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
   }
-  if (response.status === 404 && allowNotFound) return undefined;
+  if (response.status === 404) {
+    if (allowNotFound) return undefined;
+    fail("NotFound", "error.notFound", "知乎内容不存在");
+  }
+  if (response.status === 429) {
+    const retryAfterSeconds = parseRetryAfter(response.headers);
+    throw flare.error({
+      code: "RateLimited",
+      message: retryAfterSeconds !== undefined
+        ? {
+            key: "error.rateLimitedRetryAfter",
+            fallback: "知乎请求过于频繁，请在 {seconds} 秒后重试",
+            args: { seconds: retryAfterSeconds },
+          }
+        : { key: "error.rateLimited", fallback: "知乎请求过于频繁，请稍后再试" },
+      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    });
+  }
   if (response.status === 403) {
-    fail("Remote", "知乎风控拦截了请求，请稍后再试或重新登录");
+    const error = asObject(parseJsonObject(response.body)?.error);
+    const errorCode = text(error?.code).trim();
+    const message = text(error?.message).trim();
+    if (errorCode === "101" || /未经过验证|登录/.test(message)) {
+      fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
+    }
+    failRemoteMessage("Remote", "", "error.blocked", "知乎风控拦截了请求，请稍后再试或重新登录", errorCode || undefined);
   }
   if (response.status < 200 || response.status >= 300) {
-    fail("Remote", "知乎接口返回错误（" + String(response.status) + "）");
+    fail("Remote", "error.httpStatus", "知乎接口返回错误（{status}）", { status: response.status });
   }
   if (response.status === 204 || !response.body.trim()) {
     if (method !== "GET") return {};
-    fail("InvalidResponse", "知乎没有返回内容");
+    fail("InvalidResponse", "error.emptyBody", "知乎没有返回内容");
   }
   const root = parseJsonObject(response.body);
-  if (!root) fail("InvalidResponse", "知乎没有返回 JSON");
+  if (!root) fail("InvalidResponse", "error.invalidJson", "知乎没有返回 JSON");
   const error = asObject(root.error);
   if (error) {
-    const message = text(error.message);
-    if (text(error.code) === "101" || /未经过验证|登录/.test(message)) {
-      fail("AuthenticationRequired", "知乎登录已过期，请重新登录");
+    const errorCode = text(error.code).trim();
+    const message = text(error.message).trim();
+    if (errorCode === "101" || /未经过验证|登录/.test(message)) {
+      fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
     }
-    fail("Remote", message || "知乎接口返回错误");
+    failRemoteMessage("Remote", message, "error.remote", "知乎接口返回错误", errorCode || undefined);
   }
   return root;
 }
 
 async function readAuth(): Promise<AuthState> {
   const stored = asObject(await flare.credential.read());
-  if (!stored) fail("AuthenticationRequired", "请先登录知乎");
+  if (!stored) fail("AuthenticationRequired", "error.loginRequired", "请先登录知乎");
   const cookies = parseStoredCookies(stored.cookies);
   if (!hasCookie(cookies, "z_c0")) {
-    fail("AuthenticationRequired", "知乎登录已过期，请重新登录");
+    fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
   }
   const dc0 = text(stored.dc0) || cookieValue(cookies, "d_c0");
   if (!dc0) {
-    fail("AuthenticationRequired", "知乎登录缺少 d_c0，请重新登录");
+    fail("AuthenticationRequired", "error.loginMissingDc0", "知乎登录缺少 d_c0，请重新登录");
   }
   const xsrf =
     text(stored.xsrf) ||
@@ -1586,38 +2038,62 @@ async function hostRequest(request: HttpRequestV1): Promise<HttpResponseV1> {
     if (error && typeof error === "object" && "code" in error) {
       const code = (error as { code?: unknown }).code;
       if (code === "host.unavailable") {
-        fail("Network", "网络请求失败");
+        fail("Network", "error.network", "网络请求失败");
       }
     }
     throw error;
   }
 }
 
+function parseRetryAfter(headers: Record<string, string[]>): number | undefined {
+  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === "retry-after");
+  const value = entry?.[1]?.[0]?.trim();
+  if (!value || !/^\d+$/.test(value)) return undefined;
+  const seconds = Number(value);
+  return Number.isInteger(seconds) && seconds >= 0 && seconds <= 604800 ? seconds : undefined;
+}
+
 function parseArticleKey(id: string): ArticleRef | undefined {
-  const match = /^(answer|article|pin):(\d+)$/.exec(id);
+  const match = /^(answer|article|pin|question):(\d+)$/.exec(id);
   if (!match) return undefined;
   return { kind: match[1] as ArticleKind, id: match[2] };
+}
+
+function parseCommentsKey(id: string): ArticleRef | undefined {
+  const match = /^comments:(answer|article|pin):(\d+)$/.exec(id);
+  if (!match) return undefined;
+  return { kind: match[1] as ArticleKind, id: match[2] };
+}
+
+function contentCommentsRef(id: string): ArticleRef | undefined {
+  const ref = parseArticleKey(id) ?? parseCommentsKey(id);
+  return ref?.kind === "question" ? undefined : ref;
+}
+
+function parseCommentKey(id: string): string | undefined {
+  const match = /^comment(?:-replies)?:([A-Za-z0-9_-]+)$/.exec(id);
+  return match?.[1];
 }
 
 function parseOffset(page: PageRequestV1): number {
   if (page.direction === "refresh") return 0;
   const cursor = page.cursor;
   if (!cursor || !/^\d+$/.test(cursor)) {
-    fail("Validation", "分页游标无效");
+    fail("Validation", "error.cursorInvalid", "分页游标无效");
   }
   const value = Number(cursor);
   if (!Number.isSafeInteger(value) || value < 0) {
-    fail("Validation", "分页游标无效");
+    fail("Validation", "error.cursorInvalid", "分页游标无效");
   }
   return value;
 }
 
 function parseCursorOffset(cursor: string | undefined): number {
-  if (!cursor) fail("Validation", "分页游标无效");
-  if (!/^\d+$/.test(cursor)) fail("Validation", "分页游标无效");
+  if (!cursor) fail("Validation", "error.cursorInvalid", "分页游标无效");
+  if (!/^\d+$/.test(cursor)) fail("Validation", "error.cursorInvalid", "分页游标无效");
   const value = Number(cursor);
   if (!Number.isSafeInteger(value) || value < 0) {
-    fail("Validation", "分页游标无效");
+    fail("Validation", "error.cursorInvalid", "分页游标无效");
   }
   return value;
 }
@@ -1742,10 +2218,10 @@ function imageMedia(
 
 function cleanHtml(value: string, blockImages = false): string {
   let html = value
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<style[\s\S]*?<\/style>/gi, "")
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, "")
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, "");
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "")
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, "");
   // Flare uses figure elements to distinguish article images from inline icons.
   const imageMarkup = blockImages ? /<\/?figure\b[^>]*>|<img\b[^>]*>/gi : /<img\b[^>]*>/gi;
   let figureDepth = 0;
@@ -1771,22 +2247,35 @@ function cleanHtml(value: string, blockImages = false): string {
     const image = '<img src="' + escapeAttribute(url) + '"' + altAttribute + " />";
     return blockImages && figureDepth === 0 && !isInlineIcon(tag) ? "<figure>" + image + "</figure>" : image;
   });
-  html = html
-    .replace(/\son[a-z]+\s*=\s*"[^"]*"/gi, "")
-    .replace(/\son[a-z]+\s*=\s*'[^']*'/gi, "");
-  html = html.replace(/(src|href)=(["'])\/\//gi, "$1=$2https://");
-  html = html.replace(/(src|href)=(["'])http:\/\//gi, "$1=$2https://");
-  html = html.replace(
-    /href="https:\/\/link\.zhihu\.com\/\?target=([^"]+)"/gi,
-    (original, target: string) => {
-      try {
-        return 'href="' + escapeAttribute(decodeURIComponent(decodeEntities(target))) + '"';
-      } catch {
-        return original;
-      }
-    },
-  );
+  html = html.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+  html = html.replace(/\s+src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (_match, doubleQuoted?: string, singleQuoted?: string, unquoted?: string) => {
+      const url = normalizeMediaUrl(doubleQuoted ?? singleQuoted ?? unquoted ?? "");
+      return url ? ' src="' + escapeAttribute(url) + '"' : "";
+    });
+  html = html.replace(/\s+href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (_match, doubleQuoted?: string, singleQuoted?: string, unquoted?: string) => {
+      const url = sanitizeZhihuHref(doubleQuoted ?? singleQuoted ?? unquoted ?? "");
+      return url ? ' href="' + escapeAttribute(url) + '"' : "";
+    });
   return html.trim() || " ";
+}
+
+function sanitizeZhihuHref(raw: string): string | undefined {
+  let url = decodeEntities(raw).trim();
+  if (!url) return undefined;
+  if (url.startsWith("/") && !url.startsWith("//")) {
+    url = ZHIHU_ORIGIN + url;
+  }
+  const redirect = /^(?:https?:)?\/\/link\.zhihu\.com\/?\?(?:[^#]*&)?target=([^&#]+)/i.exec(url);
+  if (redirect) {
+    try {
+      url = decodeURIComponent(redirect[1]);
+    } catch {
+      return undefined;
+    }
+  }
+  return normalizeLinkUrl(url);
 }
 
 function isInlineIcon(tag: string): boolean {
@@ -1794,19 +2283,20 @@ function isInlineIcon(tag: string): boolean {
 }
 
 function attribute(tag: string, name: string): string {
-  const pattern = new RegExp("\\b" + name + "\\s*=\\s*([\"'])([\\s\\S]*?)\\1", "i");
+  const pattern = new RegExp("(?:^|\\s)" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", "i");
   const match = pattern.exec(tag);
-  return match ? match[2] : "";
+  return match ? (match[1] ?? match[2] ?? match[3] ?? "") : "";
 }
 
 function normalizeMediaUrl(value: string): string | undefined {
   let url = decodeEntities(value).trim();
-  if (!url || /^data:/i.test(url) || /^javascript:/i.test(url)) {
-    return undefined;
-  }
+  if (!url) return undefined;
   if (url.startsWith("//")) url = "https:" + url;
   url = url.replace(/^http:\/\//i, "https://");
-  return /^https:\/\/[^\s]+$/i.test(url) ? url : undefined;
+  if (/^https:\/\/[^\s/@]+@/i.test(url)) return undefined;
+  return /^https:\/\/[a-z0-9.-]+(?::\d+)?(?:[/?#]|$)/i.test(url) && !/[\s<>"']/.test(url)
+    ? url
+    : undefined;
 }
 
 function normalizeLinkUrl(value: string): string | undefined {
@@ -1839,14 +2329,32 @@ function zhihuSourceLanguages(...parts: string[]): string[] | undefined {
   return simplified.test(combined) ? undefined : ["zh-Hant"];
 }
 
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  mdash: "\u2014",
+  ndash: "\u2013",
+  hellip: "\u2026",
+  ldquo: "\u201c",
+  rdquo: "\u201d",
+  lsquo: "\u2018",
+  rsquo: "\u2019",
+  middot: "\u00b7",
+};
+
 function decodeEntities(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&#0*39;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&");
+  return value.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (entity, dec?: string, hex?: string, named?: string) => {
+    if (named) return NAMED_ENTITIES[named.toLowerCase()] ?? entity;
+    const code = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex!, 16);
+    if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+      return entity;
+    }
+    return code === 0xa0 ? " " : String.fromCodePoint(code);
+  });
 }
 
 function escapeHtml(value: string): string {
@@ -1879,9 +2387,9 @@ function cookieValue(cookies: ZhihuCookie[], name: string): string {
 function parseJsonObject(body: string): JsonObject | undefined {
   try {
     // Keep Zhihu's long IDs exact before JSON.parse converts numeric literals to JS numbers.
-    const json = /"id"\s*:\s*\d{16,}(?=\s*[,}])/.test(body)
+    const json = /"(?:id|question_id)"\s*:\s*\d{16,}(?=\s*[,}])/.test(body)
       ? body.replace(
-        /("id"\s*:\s*)(\d{16,})(?=\s*[,}])|"(?:[^"\\]|\\.)*"/g,
+        /("(?:id|question_id)"\s*:\s*)(\d{16,})(?=\s*[,}])|"(?:[^"\\]|\\.)*"/g,
         (token, prefix?: string, digits?: string) =>
           prefix && digits && !Number.isSafeInteger(Number(digits)) ? prefix + '"' + digits + '"' : token,
       )
@@ -1956,8 +2464,30 @@ function accountHost(context: PluginInvocationContextV1): string {
   return context.origin.slice("https://".length);
 }
 
-function fail(code: PluginErrorCodeV1, message: string): never {
-  throw flare.error({ code, message: { value: message } });
+function fail(
+  code: PluginErrorCodeV1,
+  key: string,
+  fallback: string,
+  args?: Record<string, JsonPrimitive>,
+): never {
+  throw flare.error({
+    code,
+    message: args ? { key, fallback, args } : { key, fallback },
+  });
+}
+
+function failRemoteMessage(
+  code: PluginErrorCodeV1,
+  message: string,
+  key: string,
+  fallback: string,
+  remoteCode?: string,
+): never {
+  throw flare.error({
+    code,
+    message: message ? { value: message } : { key, fallback },
+    ...(remoteCode ? { remoteCode: remoteCode.slice(0, 512) } : {}),
+  });
 }
 
 function encryptZseV4(input: string): string {
