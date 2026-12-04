@@ -31,7 +31,7 @@
   var ZSE93 = "101_3_3.0";
   var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
   var MEMBER_INCLUDE = "id,name,url_token,avatar_url,headline,description,cover_url,gender,follower_count,following_count,answer_count,articles_count,is_following,is_followed,user_type";
-  var ANSWER_DETAIL_INCLUDE = "content,excerpt,voteup_count,comment_count,question.title,question.id,author.name,author.url_token,author.avatar_url,author.headline,created_time,updated_time";
+  var ANSWER_DETAIL_INCLUDE = "content,excerpt,voteup_count,comment_count,question.title,question.id,question.answer_count,question.follower_count,question.created,author.name,author.url_token,author.avatar_url,author.headline,created_time,updated_time";
   var ARTICLE_DETAIL_INCLUDE = "content,excerpt,voteup_count,comment_count,author.name,author.url_token,author.avatar_url,author.headline,created,updated,image_url";
   var QUESTION_DETAIL_INCLUDE = "detail,excerpt,author,answer_count,follower_count,visit_count,topics,created,created_time,updated_time";
   var NOTIFICATION_BADGE_INCLUDE = "default_notifications_count,follow_notifications_count,vote_thank_notifications_count";
@@ -162,16 +162,14 @@
           if (request.page.direction === "newer") {
             fail("Unsupported", "error.timelineNewerUnsupported", "\u77E5\u4E4E\u65F6\u95F4\u7EBF\u4E0D\u652F\u6301\u66F4\u65B0\u65B9\u5411\u7684\u5206\u9875");
           }
-          if (request.timelineId === "recommend" || request.timelineId === "recommend-compact") {
-            const result = await loadRecommend(request.page, context);
-            return request.timelineId === "recommend-compact" ? compactTimeline(result, context) : result;
+          if (request.timelineId === "recommend") {
+            return loadRecommend(request.page, context);
           }
           if (request.timelineId === "hot") {
             return loadHot(request.page, context);
           }
-          if (request.timelineId === "following" || request.timelineId === "following-compact") {
-            const result = await loadFollowing(request.page, context);
-            return request.timelineId === "following-compact" ? compactTimeline(result, context) : result;
+          if (request.timelineId === "following") {
+            return loadFollowing(request.page, context);
           }
           const collection = /^collection-(\d+)$/.exec(request.timelineId);
           if (collection) return loadCollection(collection[1], request.page, context);
@@ -243,9 +241,9 @@
             return { post: await loadCommentPost(commentId, request.key, context) };
           }
           const ref = parseArticleKey(request.key.id);
-          if (ref && ref.kind !== "question") return { post: await loadContentPost(ref, context) };
+          if (ref && ref.kind !== "question") return loadContentPostDetail(ref, context);
           if (/^\d+$/.test(request.key.id)) {
-            return { post: await loadBareDeepLinkPost(request.key.id, context) };
+            return loadBareDeepLinkDetail(request.key.id, context);
           }
           return { post: await loadQuestionPost(request.key.id, context) };
         },
@@ -424,38 +422,87 @@
     if (!root || root.is_deleted === true) fail("NotFound", "error.contentNotFound", "\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
     return root;
   }
-  async function loadContentPost(ref, context, full = true) {
+  async function loadContentPostDetail(ref, context) {
     const root = { ...await loadContent(ref, context), id: ref.id };
     const post = ref.kind === "pin" ? mapPinPreview(root, context) : ref.kind === "answer" ? mapAnswerPreview(root, void 0, context) : mapArticlePreview(root, void 0, context);
     if (!post) fail("InvalidResponse", "error.contentIncomplete", "\u77E5\u4E4E\u5185\u5BB9\u8D44\u6599\u4E0D\u5B8C\u6574");
-    if (!full) return post;
     const article = ref.kind === "pin" ? mapPinDetail(root, post.key, ref.id, context) : mapArticleDetail(ref, root, post.key, context, false);
     const title = ref.kind === "pin" ? pinTitle(root) : article.title;
     const questionId = ref.kind === "answer" ? answerQuestionId(root) : void 0;
-    const heading = questionId ? '<a href="' + ZHIHU_ORIGIN + "/question/" + questionId + '">' + escapeHtml(title) + "</a>" : escapeHtml(title);
-    const content = (heading ? "<h2>" + heading + "</h2>" : "") + article.content.value;
+    const bodyHtml = article.content.value;
+    const content = (title ? "<h2><b>" + escapeHtml(title) + "</b></h2>" : "") + bodyHtml;
+    if (questionId && title) {
+      const chinese = context.locale.toLowerCase().startsWith("zh");
+      const question = asObject(root.question);
+      const answerCount = numberOrUndefined(question?.answer_count);
+      const questionCreatedAt = isoFromTimestamp(question?.created ?? question?.created_time) ?? post.createdAt;
+      const questionKey = { id: "question:" + questionId, host: accountHost(context) };
+      const questionTarget = { type: "post", key: questionKey };
+      const jumpLabel = chinese ? answerCount !== void 0 ? "\u77E5\u4E4E\u95EE\u9898 \xB7 \u67E5\u770B\u5168\u90E8 " + answerCount + " \u4E2A\u56DE\u7B54 \u203A" : "\u77E5\u4E4E\u95EE\u9898 \xB7 \u67E5\u770B\u5168\u90E8\u56DE\u7B54 \u203A" : answerCount !== void 0 ? "Zhihu Question \xB7 View all " + answerCount + " answers \u203A" : "Zhihu Question \xB7 View all answers \u203A";
+      return {
+        post: {
+          ...post,
+          content: { format: "html", value: content },
+          sourceLanguages: zhihuSourceLanguages(title, stripTags(bodyHtml)),
+          media: imageMedia(article.coverUrl ?? "", post.key.id + "-cover"),
+          mediaClickPolicy: "openMedia"
+        },
+        presentation: {
+          message: {
+            key: { id: "question-jump:" + questionId, host: accountHost(context) },
+            createdAt: questionCreatedAt,
+            icon: "List",
+            text: jumpLabel,
+            target: questionTarget
+          }
+        }
+      };
+    }
     return {
-      ...post,
-      content: { format: "html", value: content },
-      sourceLanguages: zhihuSourceLanguages(title, stripTags(article.content.value)),
-      media: imageMedia(article.coverUrl ?? "", post.key.id + "-cover"),
-      mediaClickPolicy: "openMedia"
+      post: {
+        ...post,
+        content: { format: "html", value: content },
+        sourceLanguages: zhihuSourceLanguages(title, stripTags(bodyHtml)),
+        media: imageMedia(article.coverUrl ?? "", post.key.id + "-cover"),
+        mediaClickPolicy: "openMedia"
+      }
     };
+  }
+  async function loadContentPost(ref, context, full = true) {
+    if (full) return (await loadContentPostDetail(ref, context)).post;
+    const root = { ...await loadContent(ref, context), id: ref.id };
+    const post = ref.kind === "pin" ? mapPinPreview(root, context) : ref.kind === "answer" ? mapAnswerPreview(root, void 0, context) : mapArticlePreview(root, void 0, context);
+    if (!post) fail("InvalidResponse", "error.contentIncomplete", "\u77E5\u4E4E\u5185\u5BB9\u8D44\u6599\u4E0D\u5B8C\u6574");
+    return post;
   }
   function readOnlyVoteActions(count) {
     if (count === void 0) return void 0;
     return [{ action: "Favourite", enabled: false, count }];
+  }
+  function commentCountLabel(count, context) {
+    if (count === void 0) return void 0;
+    const chinese = context.locale.toLowerCase().startsWith("zh");
+    return chinese ? count + " \u6761\u8BC4\u8BBA" : count + (count === 1 ? " comment" : " comments");
+  }
+  function replyCountLabel(count, context) {
+    if (!count) return void 0;
+    const chinese = context.locale.toLowerCase().startsWith("zh");
+    return chinese ? count + " \u6761\u56DE\u590D" : count + (count === 1 ? " reply" : " replies");
   }
   function resolvedContentRef(id) {
     if (!/^\d+$/.test(id)) return void 0;
     const cached = RESOLVED_BARE_IDS.get(id);
     return cached && cached.kind !== "question" ? cached : void 0;
   }
-  async function loadBareDeepLinkPost(id, context) {
+  async function loadBareDeepLinkDetail(id, context) {
     const cached = RESOLVED_BARE_IDS.get(id);
     if (cached) {
-      const post = cached.kind === "question" ? await loadQuestionPost(id, context) : await loadContentPost(cached, context);
-      return { ...post, key: { ...post.key, id } };
+      if (cached.kind === "question") {
+        const post = await loadQuestionPost(id, context);
+        return { post: { ...post, key: { ...post.key, id } } };
+      }
+      const detail = await loadContentPostDetail(cached, context);
+      return { ...detail, post: { ...detail.post, key: { ...detail.post.key, id } } };
     }
     const question = await apiRequest(
       "GET",
@@ -467,15 +514,15 @@
       rememberResolvedBareId(id, { kind: "question", id });
       const post = mapQuestionPreview({ ...question, id }, context, void 0, void 0, true);
       if (!post) fail("InvalidResponse", "error.questionIncomplete", "\u77E5\u4E4E\u95EE\u9898\u8D44\u6599\u4E0D\u5B8C\u6574");
-      return { ...post, key: { ...post.key, id } };
+      return { post: { ...post, key: { ...post.key, id } } };
     }
     for (const kind of ["answer", "pin"]) {
       const include = kind === "pin" ? "topics" : ANSWER_DETAIL_INCLUDE;
       const root = await apiRequest("GET", contentEndpoint({ kind, id }) + "?include=" + include, context, true);
       if (root && root.is_deleted !== true) {
         rememberResolvedBareId(id, { kind, id });
-        const post = await loadContentPost({ kind, id }, context);
-        return { ...post, key: { ...post.key, id } };
+        const detail = await loadContentPostDetail({ kind, id }, context);
+        return { ...detail, post: { ...detail.post, key: { ...detail.post.key, id } } };
       }
     }
     fail("NotFound", "error.contentNotFound", "\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
@@ -713,7 +760,7 @@
       const post = mapComment(comment, ref, context);
       if (!post) return [];
       const children = resolvedOptions.showCommentPreviews ? previews.get(text(comment.id).trim()) ?? asArray(comment.child_comments) : [];
-      return [resolvedOptions.showCommentPreviews ? commentItem(post, children, context) : { type: "post", post }];
+      return [resolvedOptions.showCommentPreviews ? commentItem(post, children, ref, context) : { type: "post", post }];
     });
     if (includeSortBanner && page.direction === "refresh" && page.limit > 1 && items.length > 0) {
       const chinese = context.locale.toLowerCase().startsWith("zh");
@@ -917,44 +964,6 @@
       endReached: olderCursor === void 0
     };
   }
-  function compactTimeline(page, context) {
-    const chinese = context.locale.toLowerCase().startsWith("zh");
-    const items = page.items?.map((item) => {
-      if (item.type !== "post") return item;
-      const { post, presentation } = item;
-      const url = post.url;
-      if (!url) return item;
-      const html = post.content.value;
-      const heading = /^<b>([^<]*)<\/b>(?:<br\/>)?/.exec(html);
-      const [firstLine, ...rest] = previewText(heading ? html.slice(heading[0].length) : html).split("\n");
-      const title = heading ? decodeEntities(heading[1]) : firstLine;
-      const excerpt = heading ? [firstLine, ...rest].filter(Boolean).join(" ") : rest.join(" ");
-      const activity = presentation?.message;
-      const activityText = activity ? [activity.actor?.displayName, activity.text].filter(Boolean).join(" ") : "";
-      const count = post.repliesCount;
-      const commentCount = count === void 0 ? "" : count + (chinese ? " \u6761\u8BC4\u8BBA" : count === 1 ? " comment" : " comments");
-      const description = [[activityText, commentCount].filter(Boolean).join(" \xB7 "), excerpt].filter(Boolean).join("\n");
-      const source = {
-        name: post.author?.displayName || (chinese ? "\u77E5\u4E4E" : "Zhihu"),
-        iconUrl: post.author?.avatarUrl,
-        iconIsAvatar: Boolean(post.author?.avatarUrl)
-      };
-      return {
-        type: "feed",
-        feed: {
-          url,
-          createdAt: post.createdAt,
-          source,
-          title: title || (chinese ? "\u77E5\u4E4E\u5185\u5BB9" : "Zhihu post"),
-          description: description ? { format: "plain", value: description } : void 0,
-          media: post.media?.find(({ type }) => type === "image"),
-          sourceLanguages: post.sourceLanguages,
-          target: post.detailType === "link" ? { type: "link", url } : { type: post.detailType === "article" ? "article" : "post", key: post.key }
-        }
-      };
-    });
-    return { ...page, items };
-  }
   function recommendPagePath(cursor, limit) {
     const path = cursor.replace(/^(?:https?:)?\/\/www\.zhihu\.com(?=\/)/i, "");
     if (path.startsWith(RECOMMEND_PATH + "?") && !/[\s#\\]/.test(path)) return path;
@@ -1075,10 +1084,11 @@
     const excerpt = previewText(body) || previewText(text(target.excerpt));
     const keyId = "answer:" + id;
     const voteCount = numberOrUndefined(target.voteup_count);
+    const commentCount = numberOrUndefined(target.comment_count);
     return {
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
-      authorSubtitle: authorSubtitleOf(target.author),
+      authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
       createdAt: createdAtOverride ?? isoFromTimestamp(target.created_time ?? target.updated_time) ?? nowIso(),
       content: {
         format: "html",
@@ -1091,7 +1101,7 @@
       url: questionId ? "https://www.zhihu.com/question/" + encodeURIComponent(questionId) + "/answer/" + encodeURIComponent(id) : "https://www.zhihu.com/answer/" + encodeURIComponent(id),
       favouritesCount: voteCount,
       actions: readOnlyVoteActions(voteCount),
-      repliesCount: numberOrUndefined(target.comment_count)
+      repliesCount: commentCount
     };
   }
   function mapArticlePreview(target, thumbnail, context, createdAtOverride) {
@@ -1102,10 +1112,11 @@
     const excerpt = previewText(body) || previewText(text(target.excerpt));
     const keyId = "article:" + id;
     const voteCount = numberOrUndefined(target.voteup_count);
+    const commentCount = numberOrUndefined(target.comment_count);
     return {
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
-      authorSubtitle: authorSubtitleOf(target.author),
+      authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
       createdAt: createdAtOverride ?? isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated_time
       ) ?? nowIso(),
@@ -1120,7 +1131,7 @@
       url: "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(id),
       favouritesCount: voteCount,
       actions: readOnlyVoteActions(voteCount),
-      repliesCount: numberOrUndefined(target.comment_count)
+      repliesCount: commentCount
     };
   }
   function mapPinPreview(target, context) {
@@ -1131,10 +1142,11 @@
     const title = pinTitle(target) || (excerpt ? "" : pinLabel(context));
     const keyId = "pin:" + id;
     const voteCount = numberOrUndefined(target.like_count ?? target.reaction_count);
+    const commentCount = numberOrUndefined(target.comment_count);
     return {
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
-      authorSubtitle: authorSubtitleOf(target.author),
+      authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
       createdAt: isoFromTimestamp(target.created ?? target.created_time) ?? nowIso(),
       content: { format: "html", value: titleAndBody(title, excerpt) },
       sourceLanguages: zhihuSourceLanguages(title, excerpt),
@@ -1144,7 +1156,7 @@
       url: ZHIHU_ORIGIN + "/pin/" + id,
       favouritesCount: voteCount,
       actions: readOnlyVoteActions(voteCount),
-      repliesCount: numberOrUndefined(target.comment_count)
+      repliesCount: commentCount
     };
   }
   function mapQuestionPreview(target, context, hotText, rank, full = false) {
@@ -1200,9 +1212,12 @@
       text(target.description) || text(target.excerpt)
     ).trim();
     const url = normalizeLinkUrl(text(target.url)) || "https://www.zhihu.com/zvideo/" + encodeURIComponent(id);
+    const voteCount = numberOrUndefined(target.vote_count ?? target.voteup_count);
+    const commentCount = numberOrUndefined(target.comment_count);
     return {
       key: { id: "video:" + id, host: accountHost(context) },
       author: mapAuthor(target.author, context),
+      authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
       createdAt: isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated
       ) ?? nowIso(),
@@ -1214,10 +1229,9 @@
       ),
       detailType: "link",
       url,
-      favouritesCount: numberOrUndefined(
-        target.vote_count ?? target.voteup_count
-      ),
-      repliesCount: numberOrUndefined(target.comment_count)
+      favouritesCount: voteCount,
+      actions: readOnlyVoteActions(voteCount),
+      repliesCount: commentCount
     };
   }
   function mapHotItem(value, rank, context) {
@@ -1400,45 +1414,28 @@
     }
     return media.length ? media : void 0;
   }
-  function childCommentLines(children, chinese) {
-    const lines = [];
-    for (const entry of children.slice(0, 2)) {
-      const child = asObject(entry);
-      if (!child) continue;
-      const childAuthorObj = asObject(asObject(child.author)?.member) ?? asObject(child.author);
-      const authorName = text(childAuthorObj?.name).trim() || (chinese ? "\u77E5\u4E4E\u7528\u6237" : "Zhihu user");
-      const replyAuthor = asObject(child.reply_to_author);
-      const replyToName = text((asObject(replyAuthor?.member) ?? replyAuthor)?.name).trim();
-      const plain = stripTags(text(child.content).replace(/<br\s*\/?>/gi, " ")).replace(/\s+/g, " ").trim();
-      const chars = Array.from(plain);
-      const snippet = chars.slice(0, 60).join("") + (chars.length > 60 ? "\u2026" : "");
-      const speaker = replyToName ? "<b>" + escapeHtml(authorName) + "</b> " + (chinese ? "\u56DE\u590D " : "to ") + "<b>" + escapeHtml(replyToName) + "</b>" : "<b>" + escapeHtml(authorName) + "</b>";
-      lines.push(speaker + (snippet ? ": " + escapeHtml(snippet) : ""));
-    }
-    return lines;
-  }
-  function commentItem(post, children, context) {
+  function commentItem(post, children, ref, context) {
     const count = post.repliesCount;
     if (!post.target || !count) return { type: "post", post };
-    const chinese = context.locale.toLowerCase().startsWith("zh");
-    const lines = childCommentLines(children, chinese);
-    lines.push(chinese ? "\u67E5\u770B " + count + " \u6761\u56DE\u590D \u203A" : count === 1 ? "View 1 reply \u203A" : "View " + count + " replies \u203A");
-    const content = "<blockquote>" + lines.join("<br>") + "</blockquote>";
+    const previewItems = [];
+    for (const entry of children.slice(0, 2)) {
+      const childPost = mapComment(entry, ref, context, false, true, post.target, true);
+      if (childPost) previewItems.push(childPost);
+    }
+    const presentation = {
+      replyPreview: {
+        items: previewItems,
+        target: post.target,
+        totalCount: Math.max(count, previewItems.length)
+      }
+    };
     return {
       type: "post",
       post,
-      presentation: {
-        quotes: [{
-          key: { id: "comment-preview:" + post.key.id, host: post.key.host },
-          createdAt: post.createdAt,
-          content: { format: "html", value: content },
-          target: post.target,
-          sourceLanguages: zhihuSourceLanguages(stripTags(content))
-        }]
-      }
+      presentation
     };
   }
-  function mapComment(value, ref, context, linkToReplies = true, isChild = false) {
+  function mapComment(value, ref, context, linkToReplies = true, isChild = false, targetOverride, compactPreview = false) {
     const comment = asObject(value);
     if (!comment) return void 0;
     const id = text(comment.id).trim();
@@ -1454,19 +1451,22 @@
     const strippedContent = media ? rawContent.replace(/<a\b[^>]*class=["'][^"']*\bcomment_(?:img|gif)\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, "") : rawContent;
     const body = cleanHtml(strippedContent);
     const chinese = context.locale.toLowerCase().startsWith("zh");
-    const prefix = replyTo ? chinese ? "<p>\u56DE\u590D @" + escapeHtml(replyTo) + "\uFF1A</p>" : "<p>Reply to @" + escapeHtml(replyTo) + ":</p>" : "";
+    const prefix = !compactPreview && replyTo ? chinese ? "<p>\u56DE\u590D @" + escapeHtml(replyTo) + "\uFF1A</p>" : "<p>Reply to @" + escapeHtml(replyTo) + ":</p>" : "";
     const mainHtml = (prefix + body).trim() || " ";
     const url = ref.kind === "answer" ? "https://www.zhihu.com/answer/" + encodeURIComponent(ref.id) : ref.kind === "pin" ? ZHIHU_ORIGIN + "/pin/" + ref.id : "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(ref.id);
     const tags = [
       ...asArray(comment.comment_tag),
       ...asArray(comment.author_tag)
     ].map((entry) => text(asObject(entry)?.text).trim()).filter(Boolean);
-    const tagText = [...new Set(tags)].join(" \xB7 ");
-    const target = linkToReplies && !isChild && childCount ? { type: "post", key: { id: "comment-replies:" + id, host: accountHost(context) } } : void 0;
+    const previewReplyLabel = compactPreview && replyTo ? chinese ? "\u56DE\u590D @" + replyTo : "to @" + replyTo : void 0;
+    const rootReplyLabel = !isChild && !compactPreview ? replyCountLabel(childCount, context) : void 0;
+    const extraSubtitle = [...new Set([previewReplyLabel, ...tags, rootReplyLabel].filter(Boolean))].join(" \xB7 ");
+    const target = targetOverride ?? (linkToReplies && !isChild && childCount ? { type: "post", key: { id: "comment-replies:" + id, host: accountHost(context) } } : void 0);
+    const voteCount = numberOrUndefined(comment.vote_count ?? comment.like_count);
     return {
       key: { id: "comment:" + id, host: accountHost(context) },
       author: mapAuthor(authorObject, context),
-      authorSubtitle: authorSubtitleOf(authorObject, tagText || void 0),
+      authorSubtitle: compactPreview ? sanitizeSingleLine(extraSubtitle, 60) : authorSubtitleOf(authorObject, extraSubtitle || void 0),
       createdAt: isoFromTimestamp(comment.created_time) ?? nowIso(),
       content: { format: "html", value: mainHtml },
       sourceLanguages: zhihuSourceLanguages(stripTags(body)),
@@ -1474,7 +1474,8 @@
       detailType: "post",
       target,
       url,
-      favouritesCount: numberOrUndefined(comment.vote_count ?? comment.like_count),
+      favouritesCount: voteCount,
+      actions: compactPreview ? void 0 : readOnlyVoteActions(voteCount),
       repliesCount: isChild ? void 0 : childCount
     };
   }

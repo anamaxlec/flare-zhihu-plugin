@@ -141,18 +141,6 @@
         "title": { "key": "timeline.following.title", "fallback": "Following" },
         "icon": "Follow",
         "display": "List"
-      },
-      {
-        "id": "recommend-compact",
-        "title": { "key": "timeline.recommendCompact.title", "fallback": "Recommended (compact)" },
-        "icon": "Home",
-        "display": "List"
-      },
-      {
-        "id": "following-compact",
-        "title": { "key": "timeline.followingCompact.title", "fallback": "Following (compact)" },
-        "icon": "Follow",
-        "display": "List"
       }
     ],
     "deepLinks": [

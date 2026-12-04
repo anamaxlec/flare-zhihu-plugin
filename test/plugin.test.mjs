@@ -654,7 +654,7 @@ assert.equal(recommend.items[0].post.key.id, "answer:123");
 assert.equal(recommend.items[0].post.detailType, "post");
 assert.deepEqual(Array.from(recommend.items[0].post.sourceLanguages ?? []), ["zh-Hans"]);
 assert.equal(recommend.items[0].post.author.key.id, "u1");
-assert.equal(recommend.items[0].post.authorSubtitle, "开发者");
+assert.equal(recommend.items[0].post.authorSubtitle, "7 条评论 · 开发者");
 assert.equal(recommend.items[0].post.media[0].url, "https://pic1.zhimg.com/cover.jpg");
 assert.equal(recommend.endReached, false);
 const recommendOlder = await plugin.capabilities.timeline.page(
@@ -731,7 +731,7 @@ const followingTimeline = await plugin.capabilities.timeline.page(
 );
 assert.equal(followingTimeline.items.length, 2);
 assert.equal(followingTimeline.items[0].post.key.id, "answer:321");
-assert.equal(followingTimeline.items[0].post.authorSubtitle, "");
+assert.equal(followingTimeline.items[0].post.authorSubtitle, "1 条评论");
 assert.equal(
   followingTimeline.items[0].presentation.message.text,
   "赞同了",
@@ -748,33 +748,13 @@ assert.ok(followingTimeline.items[0].post.content.value.endsWith("…"));
 assert.equal(followingTimeline.items[0].post.media[0].url, "https://pic1.zhimg.com/original.jpg");
 assert.equal(followingTimeline.items[1].presentation, undefined);
 
-const compact = await plugin.capabilities.timeline.page({
-  timelineId: "recommend-compact", page: { direction: "refresh", limit: 20, parameters: {} }, parameters: {},
-}, context);
-const recommendedFeed = compact.items[0].feed;
-assert.equal(compact.items[0].type, "feed");
-assert.equal(recommendedFeed.source.name, "Alice");
-assert.equal(recommendedFeed.source.iconUrl, "https://pic1.zhimg.com/a.jpg");
-assert.equal(recommendedFeed.source.iconIsAvatar, true);
-assert.equal(recommendedFeed.title, "如何评价 Flutter？");
-assert.match(recommendedFeed.description.value, /7 条评论/);
-assert.equal(recommendedFeed.target.type, "post");
-assert.equal(recommendedFeed.target.key.id, "answer:123");
-assert.equal(compact.olderCursor, recommend.olderCursor);
-const compactOlder = await plugin.capabilities.timeline.page({
-  timelineId: "recommend-compact", page: { direction: "older", cursor: compact.olderCursor, limit: 20, parameters: {} },
-  parameters: {},
-}, context);
-assert.equal(compactOlder.items[0].feed.target.key.id, "article:789");
-assert.equal(compactOlder.endReached, true);
-
-const compactFollowing = await plugin.capabilities.timeline.page({
-  timelineId: "following-compact", page: { direction: "refresh", limit: 20, parameters: {} }, parameters: {},
-}, context);
-const followedFeed = compactFollowing.items[0].feed;
-assert.equal(followedFeed.source.name, "Erin");
-assert.match(followedFeed.description.value, /^Dave 赞同了 · 1 条评论/);
-assert.equal(compactFollowing.items[1].feed.target.key.id, "pin:" + pinId);
+// Compact timelines were removed; unknown timeline IDs fail with Unsupported.
+await assert.rejects(
+  () => plugin.capabilities.timeline.page({
+    timelineId: "recommend-compact", page: { direction: "refresh", limit: 20, parameters: {} }, parameters: {},
+  }, context),
+  (err) => err.code === "Unsupported",
+);
 
 const signedRequest = requests.find((request) =>
   request.url.includes("/api/v3/feed/topstory/recommend"),
@@ -965,10 +945,13 @@ assert.equal(commentsDetail.post.key.id, "comments:answer:123");
 const nativeAnswerKey = recommend.items[0].post.key;
 const nativeAnswer = await plugin.capabilities.post.detail({ key: nativeAnswerKey }, context);
 assert.equal(nativeAnswer.post.key.id, nativeAnswerKey.id);
-assert.match(nativeAnswer.post.content.value, /^<h2><a href="https:\/\/www\.zhihu\.com\/question\/456">/);
+assert.match(nativeAnswer.post.content.value, /^<h2><b>如何评价 Flutter？<\/b><\/h2>/);
+assert.doesNotMatch(nativeAnswer.post.content.value, /^<h2><a href=/);
 assert.ok(nativeAnswer.post.content.value.includes('<img src="https://pic1.zhimg.com/real.jpg"'));
 assert.doesNotMatch(nativeAnswer.post.content.value, /在 Flare 查看全部回答/);
-assert.equal(nativeAnswer.presentation?.message, undefined);
+assert.match(nativeAnswer.presentation?.message?.text ?? "", /知乎问题 · 查看全部.*回答 ›/);
+assert.equal(nativeAnswer.presentation?.message?.target?.type, "post");
+assert.equal(nativeAnswer.presentation?.message?.target?.key.id, "question:456");
 const cTabs = await plugin.capabilities.post.contextTabs({ key: nativeAnswerKey }, context);
 for (const key of [articleDetail.key, pinPreview.key, commentsKey]) {
   const tabs = await plugin.capabilities.post.contextTabs({ key }, context);
@@ -997,16 +980,23 @@ assert.equal(newestComment.repliesCount, 2);
 assert.equal(newestComment.media[0].url, "https://pic1.zhimg.com/comment-pic.jpg");
 assert.doesNotMatch(newestComment.content.value, /<blockquote>/);
 assert.equal(newestComments.items[0].presentation.message, undefined);
-const preview = newestComments.items[0].presentation.quotes[0];
-assert.match(preview.content.value, /<blockquote><b>Carol<\/b>: 赞同最新评论<br>查看 2 条回复 ›<\/blockquote>/);
+assert.equal(newestComments.items[0].presentation.quotes, undefined);
+const replyPreview = newestComments.items[0].presentation.replyPreview;
+assert.equal(replyPreview.totalCount, 2);
+assert.equal(replyPreview.items.length, 1);
+assert.equal(replyPreview.items[0].author.displayName, "Carol");
+assert.match(replyPreview.items[0].content.value, /赞同最新评论/);
 const articleComments = await plugin.capabilities.post.contextPage(
   { key: articleDetail.key, tabId: "comments", filterId: "ts", page: refresh },
   context,
 );
-assert.match(articleComments.items[0].presentation.quotes[0].content.value, /<b>Carol<\/b>: 按时间子评论<br>查看 2 条回复 ›/);
+const articleReplyPreview = articleComments.items[0].presentation.replyPreview;
+assert.equal(articleReplyPreview.totalCount, 2);
+assert.equal(articleReplyPreview.items[0].author.displayName, "Carol");
+assert.match(articleReplyPreview.items[0].content.value, /按时间子评论/);
 
 // Opening nested replies does not replace the original comment row in the Host cache.
-const subTarget = preview.target;
+const subTarget = replyPreview.target;
 assert.equal(subTarget.type, "post");
 assert.equal(subTarget.key.id, "comment-replies:c_new");
 assert.equal(newestComment.target.key.id, subTarget.key.id);

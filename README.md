@@ -11,7 +11,7 @@
 | 单站一键选择 | `recommendedOrigins` + `allowCustomOrigin: false`，添加账号直接点选知乎，无需手输域名 |
 | `session-challenge` | 遇到知乎 403 / 风控验证拦截时弹出内置 WebView 完成验证并自动恢复会话 |
 | `settings` + `storage` | 原生离线设置页（更多 → 设置）：隐藏盐选/付费内容、隐藏视频卡片、关键词屏蔽、默认排序、楼中楼预览开关 |
-| `timeline` | 推荐、热榜、关注动态、推荐（紧凑）、关注（紧凑）、个人收藏夹内容流 |
+| `timeline` | 推荐、热榜、关注动态、个人收藏夹内容流 |
 | `tab-catalog` | 在「添加标签页」选择自己的知乎收藏夹并浏览 |
 | `article` / `post` | 原生阅读回答、专栏文章、想法和问题详情；支持问题回答与评论/楼中楼排序切换（`contextTabs` / `contextPage`） |
 | `notification` | 查看近期通知与未读通知角标（`page` + `badge`），已知目标可站内直达 |
