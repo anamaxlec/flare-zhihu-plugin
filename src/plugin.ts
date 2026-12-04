@@ -280,13 +280,13 @@ defineFlareSocialPlugin({
       async detail(request, context) {
         const commentsRef = parseCommentsKey(request.key.id);
         if (commentsRef) {
-          const post = await loadContentPost(commentsRef, context, false);
+          const post = await loadContentPreview(commentsRef, context);
           return {
             post: {
               ...post,
               key: request.key,
               media: undefined,
-              target: { type: "article", key: { id: commentsRef.kind + ":" + commentsRef.id, host: accountHost(context) } },
+              target: post.target ?? { type: "article", key: post.key },
             },
           };
         }
@@ -295,7 +295,10 @@ defineFlareSocialPlugin({
           return { post: await loadCommentPost(commentId, request.key, context) };
         }
         const ref = parseArticleKey(request.key.id);
-        if (ref && ref.kind !== "question") return loadContentPostDetail(ref, context);
+        if (ref?.kind === "answer" && !request.key.id.startsWith("answer-detail:")) {
+          return loadCachedAnswerPost(ref, request.key.id, context);
+        }
+        if (ref && ref.kind !== "question") return loadContentPostDetail(ref, context, request.key);
         if (/^\d+$/.test(request.key.id)) {
           return loadBareDeepLinkDetail(request.key.id, context);
         }
@@ -504,6 +507,7 @@ async function loadContent(ref: ArticleRef, context: PluginInvocationContextV1):
 async function loadContentPostDetail(
   ref: ArticleRef,
   context: PluginInvocationContextV1,
+  key?: EntityKeyV1,
 ): Promise<{ post: PostV1; presentation?: PostPresentationV1 }> {
   const root: JsonObject = { ...await loadContent(ref, context), id: ref.id };
   const post = ref.kind === "pin" ? mapPinPreview(root, context) :
@@ -515,60 +519,61 @@ async function loadContentPostDetail(
     ? mapPinDetail(root, post.key, ref.id, context)
     : mapArticleDetail(ref, root, post.key, context, false);
   const title = ref.kind === "pin" ? pinTitle(root) : article.title;
-  const questionId = ref.kind === "answer" ? answerQuestionId(root) : undefined;
   const bodyHtml = article.content.value;
-
   const content = (title ? "<h2><b>" + escapeHtml(title) + "</b></h2>" : "") + bodyHtml;
-  if (questionId && title) {
-    const chinese = context.locale.toLowerCase().startsWith("zh");
-    const question = asObject(root.question);
-    const answerCount = numberOrUndefined(question?.answer_count);
-    const questionCreatedAt = isoFromTimestamp(question?.created ?? question?.created_time) ?? post.createdAt;
-    const questionKey: EntityKeyV1 = { id: "question:" + questionId, host: accountHost(context) };
-    const questionTarget: NavigationTargetV1 = { type: "post", key: questionKey };
-    const jumpLabel = chinese
-      ? (answerCount !== undefined ? "知乎问题 · 查看全部 " + answerCount + " 个回答 ›" : "知乎问题 · 查看全部回答 ›")
-      : (answerCount !== undefined ? "Zhihu Question · View all " + answerCount + " answers ›" : "Zhihu Question · View all answers ›");
-    return {
-      post: {
-        ...post,
-        content: { format: "html", value: content },
-        sourceLanguages: zhihuSourceLanguages(title, stripTags(bodyHtml)),
-        media: imageMedia(article.coverUrl ?? "", post.key.id + "-cover"),
-        mediaClickPolicy: "openMedia",
-      },
-      presentation: {
-        message: {
-          key: { id: "question-jump:" + questionId, host: accountHost(context) },
-          createdAt: questionCreatedAt,
-          icon: "List",
-          text: jumpLabel,
-          target: questionTarget,
-        },
-      },
-    };
-  }
-
+  const questionId = ref.kind === "answer" ? answerQuestionId(root) : undefined;
   return {
     post: {
       ...post,
+      key: key ?? post.key,
       content: { format: "html", value: content },
       sourceLanguages: zhihuSourceLanguages(title, stripTags(bodyHtml)),
-      media: imageMedia(article.coverUrl ?? "", post.key.id + "-cover"),
+      media: imageMedia(article.coverUrl ?? "", (key ?? post.key).id + "-cover"),
       mediaClickPolicy: "openMedia",
+    },
+    ...(questionId ? {
+      presentation: {
+        message: {
+          key: { ...post.key, id: "question-jump:" + ref.id },
+          createdAt: post.createdAt,
+          icon: "List",
+          text: context.locale.toLowerCase().startsWith("zh") ? "查看问题 ›" : "View question ›",
+          target: { type: "post", key: { id: questionId, host: post.key.host } },
+        },
+      },
+    } : {}),
+  };
+}
+
+async function loadCachedAnswerPost(
+  ref: ArticleRef,
+  keyId: string,
+  context: PluginInvocationContextV1,
+): Promise<{ post: PostV1; presentation: PostPresentationV1 }> {
+  // C2: Old cached answer cards still open post.detail with the feed key.
+  // Keep that shared cache entry a preview and open the full answer under its own key.
+  const post = await loadContentPreview(ref, context, keyId.startsWith("answer:"));
+  return {
+    post,
+    presentation: {
+      message: {
+        key: { ...post.key, id: "read-answer:" + ref.id },
+        createdAt: post.createdAt,
+        text: context.locale.toLowerCase().startsWith("zh") ? "阅读全文 ›" : "Read full answer ›",
+        target: post.target,
+      },
     },
   };
 }
 
-async function loadContentPost(
+async function loadContentPreview(
   ref: ArticleRef,
   context: PluginInvocationContextV1,
-  full = true,
+  showQuestionTitle = true,
 ): Promise<PostV1> {
-  if (full) return (await loadContentPostDetail(ref, context)).post;
   const root: JsonObject = { ...await loadContent(ref, context), id: ref.id };
   const post = ref.kind === "pin" ? mapPinPreview(root, context) :
-    ref.kind === "answer" ? mapAnswerPreview(root, undefined, context) :
+    ref.kind === "answer" ? mapAnswerPreview(root, undefined, context, undefined, showQuestionTitle) :
     mapArticlePreview(root, undefined, context);
   if (!post) fail("InvalidResponse", "error.contentIncomplete", "知乎内容资料不完整");
   return post;
@@ -1081,7 +1086,7 @@ function zhihuNavigationTarget(raw: string, context: PluginInvocationContextV1):
   if (!url) return undefined;
   const host = accountHost(context);
   const answer = /^https:\/\/www\.zhihu\.com\/(?:question\/\d+\/)?answer\/(\d+)(?:[/?#]|$)/.exec(url)?.[1];
-  if (answer) return { type: "post", key: { id: "answer:" + answer, host } };
+  if (answer) return answerDetailTarget(answer, host);
   const pin = /^https:\/\/www\.zhihu\.com\/pin\/(\d+)(?:[/?#]|$)/.exec(url)?.[1];
   if (pin) return { type: "post", key: { id: "pin:" + pin, host } };
   const article = /^https:\/\/zhuanlan\.zhihu\.com\/p\/(\d+)(?:[/?#]|$)/.exec(url)?.[1];
@@ -1326,6 +1331,10 @@ function mapFeedTarget(
   return undefined;
 }
 
+function answerDetailTarget(id: string, host: string): NavigationTargetV1 {
+  return { type: "post", key: { id: "answer-detail:" + id, host } };
+}
+
 function mapAnswerPreview(
   target: JsonObject,
   thumbnail: string | undefined,
@@ -1336,15 +1345,17 @@ function mapAnswerPreview(
   const id = text(target.id).trim();
   if (!/^\d+$/.test(id)) return undefined;
   const question = asObject(target.question);
-  const questionId = text(question?.id).trim();
+  const questionId = answerQuestionId(target);
   const title = showQuestionTitle ? decodeEntities(text(question?.title)).trim() : "";
   const body = text(target.content);
   const excerpt = previewText(body) || previewText(text(target.excerpt));
-  const keyId = "answer:" + id;
+  const host = accountHost(context);
+  // C2: The feed, question list and full answer render different content and share Flare's post cache.
+  const keyId = (showQuestionTitle ? "answer:" : "question-answer:") + id;
   const voteCount = numberOrUndefined(target.voteup_count);
   const commentCount = numberOrUndefined(target.comment_count);
   return {
-    key: { id: keyId, host: accountHost(context) },
+    key: { id: keyId, host },
     author: mapAuthor(target.author, context),
     authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
@@ -1359,6 +1370,7 @@ function mapAnswerPreview(
     media: imageMedia(thumbnail || text(target.thumbnail) || text(target.cover_url), keyId + "-cover") ??
       previewImage(body, keyId),
     detailType: "post",
+    target: answerDetailTarget(id, host),
     mediaClickPolicy: "openTarget",
     url: questionId
       ? "https://www.zhihu.com/question/" +
@@ -1633,14 +1645,14 @@ function mapMoment(
     icon: activity.icon,
     actor: actorProfile,
     text: [actorName, activity.text].filter(Boolean).join(" "),
-    target:
+    target: post.target ?? (
       post.detailType === "article"
         ? { type: "article", key: post.key }
         : post.detailType === "post"
           ? { type: "post", key: post.key }
           : post.url
             ? { type: "link", url: post.url }
-            : undefined,
+            : undefined),
   };
   return { type: "post", post, presentation: { message } };
 }
@@ -1674,9 +1686,12 @@ function mapArticleDetail(
     content.includes('<img src="' + escapeAttribute(coverUrl) + '"');
   const questionId = ref.kind === "answer" ? answerQuestionId(root) : undefined;
   const questionUrl = includeQuestionLink && questionId ? ZHIHU_ORIGIN + "/question/" + encodeURIComponent(questionId) : undefined;
-  const seeAllTitle = chinese ? "在 Flare 查看全部回答" : "See all answers in Flare";
+  const answerCount = numberOrUndefined(asObject(root.question)?.answer_count);
+  const questionLabel = chinese ? "查看问题" : "View question";
+  const answerTotal = answerCount === undefined ? "" : " · " + answerCount +
+    (chinese ? " 个回答" : (answerCount === 1 ? " answer" : " answers"));
   const questionLink = questionUrl
-    ? '<p><a href="' + questionUrl + '">' + seeAllTitle + "</a></p>"
+    ? '<p><small><a href="' + questionUrl + '">' + questionLabel + "</a>" + answerTotal + "</small></p>"
     : "";
   const url =
     ref.kind === "answer"
@@ -1691,17 +1706,6 @@ function mapArticleDetail(
     isoFromTimestamp(
       root.created_time ?? root.updated_time ?? root.created ?? root.updated,
     ) ?? nowIso();
-  const blocks = questionUrl
-    ? [
-      {
-        type: "embed",
-        url: questionUrl,
-        title: seeAllTitle,
-        description: title,
-      },
-      ...(content.trim() ? [{ type: "text", content: { format: "html", value: content } }] : []),
-    ]
-    : undefined;
   return {
     key,
     title,
@@ -1710,7 +1714,6 @@ function mapArticleDetail(
     content: { format: "html", value: questionLink + content },
     url,
     coverUrl: coverInBody ? undefined : coverUrl,
-    ...(blocks ? { blocks } : {}),
   } as ArticleV1;
 }
 
@@ -2252,9 +2255,10 @@ function parseRetryAfter(headers: Record<string, string[]>): number | undefined 
 }
 
 function parseArticleKey(id: string): ArticleRef | undefined {
-  const match = /^(answer|article|pin|question):(\d+)$/.exec(id);
+  const match = /^(answer(?:-detail)?|question-answer|article|pin|question):(\d+)$/.exec(id);
   if (!match) return undefined;
-  return { kind: match[1] as ArticleKind, id: match[2] };
+  const kind = match[1];
+  return { kind: kind === "question-answer" || kind === "answer-detail" ? "answer" : kind as ArticleKind, id: match[2] };
 }
 
 function parseCommentsKey(id: string): ArticleRef | undefined {

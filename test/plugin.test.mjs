@@ -343,7 +343,7 @@ function route(request) {
     return json({
       id: "123",
       type: "answer",
-      question: { id: "456", title: "如何评价 Flutter？" },
+      question: { id: "456", title: "如何评价 Flutter？", answer_count: 2 },
       author: {
         id: "u1",
         url_token: "alice",
@@ -654,6 +654,8 @@ assert.equal(recommend.items.length, 1);
 assert.equal(recommend.items[0].type, "post");
 assert.equal(recommend.items[0].post.key.id, "answer:123");
 assert.equal(recommend.items[0].post.detailType, "post");
+assert.equal(recommend.items[0].post.target.type, "post");
+assert.equal(recommend.items[0].post.target.key.id, "answer-detail:123");
 assert.deepEqual(Array.from(recommend.items[0].post.sourceLanguages ?? []), ["zh-Hans"]);
 assert.equal(recommend.items[0].post.author.key.id, "u1");
 assert.equal(recommend.items[0].post.authorSubtitle, "开发者");
@@ -746,6 +748,7 @@ assert.equal(
   followingTimeline.items[0].presentation.message.target.type,
   "post",
 );
+assert.equal(followingTimeline.items[0].presentation.message.target.key.id, "answer-detail:321");
 
 assert.equal(followingTimeline.items[0].presentation.message.actor.displayName, "Dave");
 assert.equal(followingTimeline.items[0].presentation.message.icon, "Like");
@@ -778,16 +781,9 @@ const detail = await plugin.capabilities.article.detail(
   context,
 );
 assert.equal(detail.title, "如何评价 Flutter？");
-assert.ok(detail.content.value.startsWith('<p><a href="https://www.zhihu.com/question/456">在 Flare 查看全部回答</a></p>'));
-assert.equal(detail.blocks?.length, 2);
-assert.deepEqual(JSON.parse(JSON.stringify(detail.blocks?.[0])), {
-  type: "embed",
-  url: "https://www.zhihu.com/question/456",
-  title: "在 Flare 查看全部回答",
-  description: "如何评价 Flutter？",
-});
-assert.equal(detail.blocks?.[1].type, "text");
-assert.ok(detail.blocks?.[1].content.value.includes('<img src="https://pic1.zhimg.com/real.jpg"'));
+assert.ok(detail.content.value.startsWith('<p><small><a href="https://www.zhihu.com/question/456">查看问题</a> · 2 个回答</small></p><p>正文</p>'));
+assert.equal(detail.blocks, undefined);
+assert.equal(detail.content.value.includes(detail.title), false);
 assert.ok(detail.content.value.includes('<img src="https://pic1.zhimg.com/real.jpg"'));
 assert.ok(!detail.content.value.includes("<script"));
 assert.equal(detail.coverUrl, undefined);
@@ -866,7 +862,7 @@ assert.equal(linkedQuestion.items[1].post.detailType, "post");
 const otherAnswers = await plugin.capabilities.post.context({
   key: answerQuestionKey, page: older(linkedQuestion.olderCursor),
 }, context);
-assert.equal(otherAnswers.items[0].post.key.id, "answer:124");
+assert.equal(otherAnswers.items[0].post.key.id, "question-answer:124");
 const deepLinkQuestion = await plugin.capabilities.post.detail({ key: { ...answerQuestionKey, id: "456" } }, context);
 assert.equal(deepLinkQuestion.post.key.id, "456");
 assert.equal(deepLinkQuestion.post.author, undefined);
@@ -920,14 +916,19 @@ const questionAnswersPage = await plugin.capabilities.article.comments({ key: qu
 assert.equal(questionAnswersPage.items.length, 2);
 assert.equal(questionAnswersPage.items[0].type, "message");
 assert.equal(questionAnswersPage.items[0].message.target.key.id, "question:999");
-assert.equal(questionAnswersPage.items[1].post.key.id, "answer:123");
-assert.equal(questionAnswersPage.items[1].post.detailType, "post");
-assert.equal(questionAnswersPage.items[1].post.content.value, "回答列表摘要");
+// C2: The preview inside a question cannot replace the same answer's feed card.
+const questionAnswer = questionAnswersPage.items[1].post;
+assert.notEqual(questionAnswer.key.id, recommend.items[0].post.key.id);
+assert.equal(questionAnswer.detailType, "post");
+assert.equal(questionAnswer.target.type, "post");
+assert.equal(questionAnswer.target.key.id, recommend.items[0].post.target.key.id);
+assert.equal(questionAnswer.content.value, "回答列表摘要");
+assert.match(recommend.items[0].post.content.value, /^<b>如何评价 Flutter？<\/b>/);
 const moreQuestionAnswers = await plugin.capabilities.article.comments({
   key: questionKey, page: older(questionAnswersPage.olderCursor),
 }, context);
 assert.equal(moreQuestionAnswers.items.length, 1);
-assert.equal(moreQuestionAnswers.items[0].post.key.id, "answer:124");
+assert.equal(moreQuestionAnswers.items[0].post.key.id, "question-answer:124");
 
 // v2: accountCapabilities.negotiate + Question sorting + Comment sorting + 楼中楼
 const negotiated = await plugin.capabilities.accountCapabilities.negotiate({ currentCapabilities: {} }, context);
@@ -948,21 +949,40 @@ const qUpdated = await plugin.capabilities.post.contextPage(
   context,
 );
 assert.equal(qUpdated.items.length, 1);
-assert.equal(qUpdated.items[0].post.key.id, "answer:125");
+assert.equal(qUpdated.items[0].post.target.key.id, "answer-detail:125");
 
 const commentsKey = { id: "comments:answer:123", host: "www.zhihu.com" };
 const commentsDetail = await plugin.capabilities.post.detail({ key: commentsKey }, context);
 assert.equal(commentsDetail.post.key.id, "comments:answer:123");
-const nativeAnswerKey = recommend.items[0].post.key;
+// C2: An older cached card can still open post.detail. The result must remain a preview.
+const feedAnswer = recommend.items[0].post;
+const nativeAnswerKey = feedAnswer.target.key;
+const cachedAnswer = await plugin.capabilities.post.detail({ key: feedAnswer.key }, context);
+assert.equal(cachedAnswer.post.key.id, feedAnswer.key.id);
+assert.match(cachedAnswer.post.content.value, /^<b>如何评价 Flutter？<\/b>/);
+assert.doesNotMatch(cachedAnswer.post.content.value, /<(?:h2|p|img|figure)\b|查看问题/);
+assert.equal(cachedAnswer.presentation.message.text, "阅读全文 ›");
+assert.equal(cachedAnswer.presentation.message.target.type, "post");
+assert.equal(cachedAnswer.presentation.message.target.key.id, nativeAnswerKey.id);
+const cachedQuestionAnswer = await plugin.capabilities.post.detail({ key: questionAnswer.key }, context);
+assert.equal(cachedQuestionAnswer.post.key.id, questionAnswer.key.id);
+assert.doesNotMatch(cachedQuestionAnswer.post.content.value, /Flutter|查看问题/);
+assert.equal(cachedQuestionAnswer.presentation.message.target.key.id, nativeAnswerKey.id);
 const nativeAnswer = await plugin.capabilities.post.detail({ key: nativeAnswerKey }, context);
 assert.equal(nativeAnswer.post.key.id, nativeAnswerKey.id);
-assert.match(nativeAnswer.post.content.value, /^<h2><b>如何评价 Flutter？<\/b><\/h2>/);
-assert.doesNotMatch(nativeAnswer.post.content.value, /^<h2><a href=/);
-assert.ok(nativeAnswer.post.content.value.includes('<img src="https://pic1.zhimg.com/real.jpg"'));
-assert.doesNotMatch(nativeAnswer.post.content.value, /在 Flare 查看全部回答/);
-assert.match(nativeAnswer.presentation?.message?.text ?? "", /知乎问题 · 查看全部.*回答 ›/);
-assert.equal(nativeAnswer.presentation?.message?.target?.type, "post");
-assert.equal(nativeAnswer.presentation?.message?.target?.key.id, "question:456");
+assert.notEqual(nativeAnswer.post.key.id, feedAnswer.key.id);
+assert.notEqual(nativeAnswer.post.key.id, questionAnswer.key.id);
+assert.match(nativeAnswer.post.content.value, /^<h2><b>如何评价 Flutter？<\/b><\/h2><p>正文<\/p>/);
+assert.doesNotMatch(nativeAnswer.post.content.value, /查看问题/);
+assert.match(nativeAnswer.post.content.value, /<figure><img src="https:\/\/pic1\.zhimg\.com\/real\.jpg"/);
+// C2: Use Flare's native top message and the same question route as a direct question link.
+const questionJump = nativeAnswer.presentation.message;
+assert.equal(questionJump.text, "查看问题 ›");
+assert.equal(questionJump.icon, "List");
+assert.equal(questionJump.target.type, "post");
+assert.equal(questionJump.target.key.id, deepLinkQuestion.post.key.id);
+const jumpTabs = await plugin.capabilities.post.contextTabs({ key: questionJump.target.key }, context);
+assert.deepEqual(Array.from(jumpTabs.tabs, (t) => t.id), ["answers"]);
 const cTabs = await plugin.capabilities.post.contextTabs({ key: nativeAnswerKey }, context);
 for (const key of [articleDetail.key, pinPreview.key, commentsKey]) {
   const tabs = await plugin.capabilities.post.contextTabs({ key }, context);
@@ -1051,7 +1071,7 @@ const moreQuestion = await plugin.capabilities.post.context({
   key: questionKey, page: older(questionPage.olderCursor),
 }, context);
 assert.equal(moreQuestion.items.length, 1);
-assert.equal(moreQuestion.items[0].post.key.id, "answer:124");
+assert.equal(moreQuestion.items[0].post.key.id, "question-answer:124");
 
 const collectionTabs = await plugin.capabilities.tabCatalog.page(refresh, context);
 const folder = collectionTabs.items[0].timelines.items[0];
@@ -1104,6 +1124,9 @@ assert.equal(badge.value, 6);
 const deepLinkAnswer = await plugin.capabilities.post.detail({ key: { id: "123", host: "www.zhihu.com" } }, context);
 assert.equal(deepLinkAnswer.post.key.id, "123");
 assert.equal(deepLinkAnswer.post.url, "https://www.zhihu.com/question/456/answer/123");
+assert.match(deepLinkAnswer.post.content.value, /<h2><b>如何评价 Flutter？<\/b><\/h2><p>正文<\/p>/);
+assert.match(deepLinkAnswer.post.content.value, /<figure><img src="https:\/\/pic1\.zhimg\.com\/real\.jpg"/);
+assert.equal(deepLinkAnswer.presentation.message.target.key.id, questionJump.target.key.id);
 const deepLinkAnswerTabs = await plugin.capabilities.post.contextTabs({ key: { id: "123", host: "www.zhihu.com" } }, context);
 assert.deepEqual(Array.from(deepLinkAnswerTabs.tabs, (t) => t.id), ["comments"]);
 
