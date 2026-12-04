@@ -1,23 +1,23 @@
 const ACCOUNT_CAPABILITIES_CAPABILITY = "flare.datasource.account-capabilities/v1";
+const SESSION_CHALLENGE_CAPABILITY = "flare.datasource.session-challenge/v1";
 const TIMELINE_CAPABILITY = "flare.datasource.timeline/v1";
 const ARTICLE_CAPABILITY = "flare.datasource.article/v1";
 const POST_CAPABILITY = "flare.datasource.post/v1";
 const TAB_CATALOG_CAPABILITY = "flare.datasource.tab-catalog/v1";
 const NOTIFICATION_CAPABILITY = "flare.datasource.notification/v1";
 const SEARCH_CAPABILITY = "flare.datasource.search/v1";
-const COMPOSE_CAPABILITY = "flare.datasource.compose/v1";
 const PROFILE_CAPABILITY = "flare.datasource.profile/v1";
-const RELATION_CAPABILITY = "flare.datasource.relation/v1";
 
+// C1: Strictly read-only capabilities; no vote/follow/comment/publish mutations.
 const ACCOUNT_CAPABILITIES: Record<string, string[]> = {
   [ACCOUNT_CAPABILITIES_CAPABILITY]: ["negotiate"],
+  [SESSION_CHALLENGE_CAPABILITY]: ["complete"],
   [TIMELINE_CAPABILITY]: ["page"],
   [ARTICLE_CAPABILITY]: ["detail", "comments"],
-  [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage", "mutate"],
+  [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage"],
   [TAB_CATALOG_CAPABILITY]: ["page"],
-  [NOTIFICATION_CAPABILITY]: ["page"],
+  [NOTIFICATION_CAPABILITY]: ["page", "badge"],
   [SEARCH_CAPABILITY]: ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
-  [COMPOSE_CAPABILITY]: ["publish"],
   [PROFILE_CAPABILITY]: [
     "byId",
     "byHandle",
@@ -25,7 +25,6 @@ const ACCOUNT_CAPABILITIES: Record<string, string[]> = {
     "following",
     "followers",
   ],
-  [RELATION_CAPABILITY]: ["state", "mutate"],
 };
 
 const ZHIHU_HOST = "www.zhihu.com";
@@ -41,14 +40,44 @@ const ARTICLE_DETAIL_INCLUDE =
   "content,excerpt,voteup_count,comment_count,author.name,author.url_token,author.avatar_url,author.headline,created,updated,image_url";
 const QUESTION_DETAIL_INCLUDE =
   "detail,excerpt,author,answer_count,follower_count,visit_count,topics,created,created_time,updated_time";
+const NOTIFICATION_BADGE_INCLUDE =
+  "default_notifications_count,follow_notifications_count,vote_thank_notifications_count";
 const RECOMMEND_PATH = "/api/v3/feed/topstory/recommend";
 const PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 20;
 const PREVIEW_LENGTH = 144;
-const COMPOSE_LENGTH = 1000;
+const SESSION_COOKIE_NAMES = new Set(["z_c0", "d_c0", "_xsrf", "SESSIONID", "KLBRSID"]);
 const URL_TOKEN_CACHE = new Map<string, string>();
 const COMMENT_CONTEXT = new Map<string, ArticleRef>();
 const CHILD_COMMENT_INFO = new Map<string, { isChild: boolean; childCount?: number }>();
+const RESOLVED_BARE_IDS = new Map<string, ArticleRef>();
+
+type PluginOptions = {
+  hidePaidContent: boolean;
+  hideVideoItems: boolean;
+  showCommentPreviews: boolean;
+  defaultAnswerSort: "default" | "updated";
+  defaultCommentSort: "score" | "ts";
+  blockedKeywords: string[];
+};
+
+const DEFAULT_OPTIONS: PluginOptions = {
+  hidePaidContent: false,
+  hideVideoItems: false,
+  showCommentPreviews: true,
+  defaultAnswerSort: "default",
+  defaultCommentSort: "score",
+  blockedKeywords: [],
+};
+
+function rememberResolvedBareId(id: string, ref: ArticleRef): void {
+  if (!id) return;
+  if (RESOLVED_BARE_IDS.size >= 200) {
+    const oldest = RESOLVED_BARE_IDS.keys().next().value;
+    if (oldest !== undefined) RESOLVED_BARE_IDS.delete(oldest);
+  }
+  RESOLVED_BARE_IDS.set(id, ref);
+}
 
 function rememberCommentContext(commentId: string, ref: ArticleRef): void {
   if (!commentId || ref.id === "0") return;
@@ -72,26 +101,9 @@ type JsonObject = Record<string, unknown>;
 type ZhihuCookie = { name: string; value: string };
 type ArticleKind = "answer" | "article" | "pin" | "question";
 type ArticleRef = { kind: ArticleKind; id: string };
-type AuthState = { cookies: ZhihuCookie[]; dc0: string; xsrf: string };
+type AuthState = { cookies: ZhihuCookie[]; dc0: string; xsrf: string; userAgent?: string };
 
 defineFlareSocialPlugin({
-  detector: {
-    detect(request) {
-      if (request.origin.toLowerCase() !== ZHIHU_ORIGIN) {
-        return { match: "none", canonicalOrigin: request.origin };
-      }
-      return {
-        match: "exact",
-        canonicalOrigin: request.origin,
-        software: "Zhihu",
-        instance: {
-          domain: ZHIHU_HOST,
-          title: "知乎",
-          description: "Zhihu hot list, recommendations and answers",
-        },
-      };
-    },
-  },
   login: {
     browser: {
       async begin(_request, context) {
@@ -101,12 +113,14 @@ defineFlareSocialPlugin({
         const path = "/api/v4/me";
         const probeUrl = context.origin + path;
         const cookies = request.cookies.cookies
-          .filter((cookie) => cookie.sourceUrl === probeUrl)
+          .filter((cookie) => cookie.sourceUrl === probeUrl && cookie.value)
           .map(({ name, value }) => ({ name, value }));
+        const userAgent = sanitizeUserAgent(request.userAgent);
         const auth: AuthState = {
           cookies,
           dc0: cookieValue(cookies, "d_c0"),
           xsrf: cookieValue(cookies, "_xsrf"),
+          ...(userAgent ? { userAgent } : {}),
         };
         if (!hasCookie(cookies, "z_c0") || !auth.dc0) {
           return { type: "pending" };
@@ -114,7 +128,7 @@ defineFlareSocialPlugin({
         const response = await hostRequest({
           url: probeUrl,
           cookies,
-          headers: signedHeaders(path, auth, false),
+          headers: await signedHeaders(path, auth),
         });
         if (response.status === 401 || response.status === 403) {
           return { type: "pending" };
@@ -130,13 +144,20 @@ defineFlareSocialPlugin({
         if (!userId) return { type: "pending" };
         const name = text(root.name).trim();
         const urlToken = text(root.url_token).trim();
+        const mergedCookies = mergeCookieUpdates(cookies, parseSetCookieHeaders(response.headers));
+        const finalAuth: AuthState = {
+          cookies: mergedCookies,
+          dc0: cookieValue(mergedCookies, "d_c0") || auth.dc0,
+          xsrf: cookieValue(mergedCookies, "_xsrf") || auth.xsrf,
+          ...(userAgent ? { userAgent } : {}),
+        };
         return {
           type: "success",
           value: {
             accountId: userId,
             origin: context.origin,
             credential: {
-              ...auth,
+              ...finalAuth,
               userId,
               urlToken,
               userName: name,
@@ -161,6 +182,9 @@ defineFlareSocialPlugin({
         await readAuth();
         return { capabilities: ACCOUNT_CAPABILITIES };
       },
+    },
+    sessionChallenge: {
+      complete: completeSessionChallenge,
     },
     timeline: {
       async page(request, context) {
@@ -189,6 +213,9 @@ defineFlareSocialPlugin({
     notification: {
       async page(request, context) {
         return loadNotifications(request.page, context);
+      },
+      async badge(_request, context) {
+        return loadNotificationBadge(context);
       },
     },
     search: {
@@ -227,9 +254,6 @@ defineFlareSocialPlugin({
         return { items: [...words].map((name) => ({ name })), endReached: true };
       },
     },
-    compose: {
-      publish: publishContent,
-    },
     post: {
       async detail(request, context) {
         const commentsRef = parseCommentsKey(request.key.id);
@@ -250,16 +274,21 @@ defineFlareSocialPlugin({
         }
         const ref = parseArticleKey(request.key.id);
         if (ref && ref.kind !== "question") return { post: await loadContentPost(ref, context) };
+        if (/^\d+$/.test(request.key.id)) {
+          return { post: await loadBareDeepLinkPost(request.key.id, context) };
+        }
         return { post: await loadQuestionPost(request.key.id, context) };
       },
       async contextTabs(request) {
-        if (contentCommentsRef(request.key.id)) {
+        const options = await readOptions();
+        const directRef = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+        if (directRef) {
           return {
             tabs: [{
               id: "comments",
               title: { key: "contextTab.comments", fallback: "Comments" },
               filter: {
-                defaultOptionId: "score",
+                defaultOptionId: options.defaultCommentSort,
                 options: [
                   { id: "score", title: { key: "contextFilter.score", fallback: "Default" } },
                   { id: "ts", title: { key: "contextFilter.ts", fallback: "Newest" } },
@@ -295,7 +324,7 @@ defineFlareSocialPlugin({
               id: "answers",
               title: { key: "contextTab.answers", fallback: "Answers" },
               filter: {
-                defaultOptionId: "default",
+                defaultOptionId: options.defaultAnswerSort,
                 options: [
                   { id: "default", title: { key: "contextFilter.default", fallback: "Default" } },
                   { id: "updated", title: { key: "contextFilter.updated", fallback: "Newest" } },
@@ -307,10 +336,15 @@ defineFlareSocialPlugin({
         return { tabs: [] };
       },
       async contextPage(request, context) {
-        const commentsRef = contentCommentsRef(request.key.id);
+        const options = await readOptions();
+        const commentsRef = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
         if (commentsRef) {
-          const orderBy = request.filterId === "ts" ? "ts" : "score";
-          return loadRootComments(commentsRef, request.page, context, orderBy);
+          const orderBy = request.filterId === "ts"
+            ? "ts"
+            : request.filterId === "score"
+              ? "score"
+              : options.defaultCommentSort;
+          return loadRootComments(commentsRef, request.page, context, orderBy, false, options);
         }
         const commentId = parseCommentKey(request.key.id);
         if (commentId) {
@@ -318,42 +352,26 @@ defineFlareSocialPlugin({
           return loadChildComments(commentId, orderBy, request.page, context);
         }
         if (/^(?:question:)?\d+$/.test(request.key.id)) {
-          const order = request.filterId === "updated" ? "updated" : "default";
+          const order = request.filterId === "updated"
+            ? "updated"
+            : request.filterId === "default"
+              ? "default"
+              : options.defaultAnswerSort;
           return loadQuestionAnswers(request.key.id, request.page, context, false, order);
         }
         return { items: [], endReached: true };
       },
       async context(request, context) {
-        const ref = contentCommentsRef(request.key.id);
-        if (ref) return loadRootComments(ref, request.page, context);
+        const options = await readOptions();
+        const ref = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+        if (ref) return loadRootComments(ref, request.page, context, options.defaultCommentSort, false, options);
         const commentId = parseCommentKey(request.key.id);
         if (commentId) {
           const info = CHILD_COMMENT_INFO.get(commentId);
           if (info?.isChild || info?.childCount === 0) return { items: [], endReached: true };
           return loadChildComments(commentId, "ts", request.page, context);
         }
-        return loadQuestionAnswers(request.key.id, request.page, context, true);
-      },
-      async mutate(request, context) {
-        const commentsRef = parseCommentsKey(request.key.id);
-        const ref = parseArticleKey(request.key.id) ?? commentsRef;
-        if (!ref || ref.kind === "question" || (request.action !== "Favourite" && request.action !== "Unfavourite")) {
-          fail("Unsupported", "error.postActionUnsupported", "这条知乎内容不支持此操作");
-        }
-        const result = await mutateVote(ref, request.action === "Favourite", context, !commentsRef);
-        if (result.type !== "updatedPost") return result;
-        if (commentsRef) {
-          return {
-            type: "updatedPost",
-            post: {
-              ...result.post,
-              key: request.key,
-              media: undefined,
-              target: { type: "article", key: { id: commentsRef.kind + ":" + commentsRef.id, host: accountHost(context) } },
-            },
-          };
-        }
-        return { type: "updatedPost", post: { ...result.post, key: request.key } };
+        return loadQuestionAnswers(request.key.id, request.page, context, true, options.defaultAnswerSort);
       },
     },
     article: {
@@ -366,10 +384,11 @@ defineFlareSocialPlugin({
         return mapArticleDetail(ref, root, request.key, context);
       },
       async comments(request, context) {
+        const options = await readOptions();
         const ref = parseArticleKey(request.key.id);
         if (!ref) fail("NotFound", "error.contentInvalidId", "无法识别这条知乎内容");
         if (ref.kind === "question") {
-          const result = await loadQuestionAnswers(ref.id, request.page, context, false);
+          const result = await loadQuestionAnswers(ref.id, request.page, context, false, options.defaultAnswerSort);
           if (request.page.direction === "refresh" && request.page.limit > 1 && result.items?.length) {
             const chinese = context.locale.toLowerCase().startsWith("zh");
             result.items.unshift({
@@ -388,7 +407,7 @@ defineFlareSocialPlugin({
         if (request.page.direction === "newer") {
           fail("Unsupported", "error.commentsNewerUnsupported", "知乎评论不支持更新方向的分页");
         }
-        return loadRootComments(ref, request.page, context, "score", true);
+        return loadRootComments(ref, request.page, context, options.defaultCommentSort, true, options);
       },
     },
     profile: {
@@ -445,26 +464,6 @@ defineFlareSocialPlugin({
         return loadPeople(request.key.id, "followers", request.page, context);
       },
     },
-    relation: {
-      async state(request, context) {
-        const member = await fetchMember(request.key.id, context);
-        return relationOf(member, request.key);
-      },
-      async mutate(request, context) {
-        if (request.action !== "Follow" && request.action !== "Unfollow") {
-          fail("Unsupported", "error.relationUnsupported", "知乎只支持关注和取消关注");
-        }
-        const path =
-          "/api/v4/members/" + encodeURIComponent(request.key.id) + "/followers";
-        const body = request.action === "Follow" ? {} : { _method: "DELETE" };
-        await apiPost(path, body, context);
-        const member = await fetchMember(request.key.id, context);
-        return {
-          type: "updatedRelation",
-          relation: relationOf(member, request.key),
-        };
-      },
-    },
   },
 });
 
@@ -510,116 +509,171 @@ async function loadContentPost(
   };
 }
 
-async function mutateVote(
-  ref: ArticleRef,
-  active: boolean,
+function readOnlyVoteActions(count: number | undefined): ActionDescriptorV1[] | undefined {
+  // C1: Keep vote count visible as a disabled indicator; never expose write actions.
+  if (count === undefined) return undefined;
+  return [{ action: "Favourite", enabled: false, count }];
+}
+
+function resolvedContentRef(id: string): ArticleRef | undefined {
+  if (!/^\d+$/.test(id)) return undefined;
+  const cached = RESOLVED_BARE_IDS.get(id);
+  return cached && cached.kind !== "question" ? cached : undefined;
+}
+
+async function loadBareDeepLinkPost(
+  id: string,
   context: PluginInvocationContextV1,
-  full: boolean,
-): Promise<PostMutationResultV1> {
-  const post = await loadContentPost(ref, context, full);
-  if (post.actions?.[0]?.active === active) return { type: "updatedPost", post };
-  const endpoint = contentEndpoint(ref) + "/voters";
-  const response = ref.kind === "pin"
-    ? await apiRequest(active ? "POST" : "DELETE", endpoint + "/up", undefined, context, false)
-    : await apiPost(endpoint, ref.kind === "answer"
-      ? { type: active ? "up" : "neutral" }
-      : { voting: active ? 1 : 0 }, context);
-  const count = numberOrUndefined(
-    response?.liked_count ?? response?.like_count ?? response?.reaction_count ?? response?.voteup_count,
-  ) ?? post.favouritesCount;
-  const confirmed = typeof response?.is_liked === "boolean" ? response.is_liked : active;
-  const actions = voteActions(confirmed, count) ?? [];
-  const reply = post.actions?.find(({ action }) => action === "Reply");
-  if (reply) actions.push(reply);
-  return {
-    type: "updatedPost",
-    post: { ...post, favouritesCount: count, actions },
-  };
-}
-
-function voteActions(active: boolean | undefined, count: number | undefined): ActionDescriptorV1[] | undefined {
-  if (active === undefined && count === undefined) return undefined;
-  return [{ action: active ? "Unfavourite" : "Favourite", active, count }];
-}
-
-function contentActions(target: JsonObject, active: boolean | undefined, count: number | undefined): ActionDescriptorV1[] {
-  const actions = voteActions(active, count) ?? [];
-  if (target.can_comment !== false && target.admin_closed_comment !== true &&
-      target.comment_permission !== "none" && target.comment_permission !== "closed") {
-    actions.push({ action: "Reply" });
+): Promise<PostV1> {
+  const cached = RESOLVED_BARE_IDS.get(id);
+  if (cached) {
+    const post = cached.kind === "question"
+      ? await loadQuestionPost(id, context)
+      : await loadContentPost(cached, context);
+    return { ...post, key: { ...post.key, id } };
   }
-  return actions;
-}
-
-async function publishContent(
-  request: ComposeRequestV1,
-  context: PluginInvocationContextV1,
-): Promise<ComposeResultV1> {
-  const body = request.text.trim();
-  if (!body || body.length > COMPOSE_LENGTH) {
-    fail("Validation", "error.composeLength", "知乎内容需要 1 至 {max} 个字符", { max: COMPOSE_LENGTH });
+  const question = await apiRequest(
+    "GET",
+    "/api/v4/questions/" + id + "?include=" + QUESTION_DETAIL_INCLUDE,
+    context,
+    true,
+  );
+  if (question) {
+    rememberResolvedBareId(id, { kind: "question", id });
+    const post = mapQuestionPreview({ ...question, id }, context, undefined, undefined, true);
+    if (!post) fail("InvalidResponse", "error.questionIncomplete", "知乎问题资料不完整");
+    return { ...post, key: { ...post.key, id } };
   }
-  if (request.assets.length || request.poll || request.sensitive || request.spoilerText ||
-      request.visibility !== "public" || request.languages.length) {
-    fail("Unsupported", "error.composeTextOnly", "知乎插件目前支持公开发布纯文字");
-  }
-  const html = body.split(/\r?\n/).map((line) => "<p>" + escapeHtml(line) + "</p>").join("");
-  if (request.replyTo) {
-    const commentReplyId = parseCommentKey(request.replyTo.id);
-    const ref = parseArticleKey(request.replyTo.id) ??
-      parseCommentsKey(request.replyTo.id) ??
-      (commentReplyId ? COMMENT_CONTEXT.get(commentReplyId) : undefined);
-    if (!ref || ref.kind === "question" || request.replyTo.host !== accountHost(context)) {
-      fail("Unsupported", "error.composeReplyUnsupported", "只支持评论知乎回答、文章和想法");
+  for (const kind of ["answer", "pin"] as const) {
+    const include = kind === "pin" ? "topics" : ANSWER_DETAIL_INCLUDE;
+    const root = await apiRequest("GET", contentEndpoint({ kind, id }) + "?include=" + include, context, true);
+    if (root && root.is_deleted !== true) {
+      rememberResolvedBareId(id, { kind, id });
+      const post = await loadContentPost({ kind, id }, context);
+      return { ...post, key: { ...post.key, id } };
     }
-    const endpoint = "/api/v4/comment_v5/" + ref.kind + "s/" + ref.id + "/comment";
-    const response = await apiPost(
-      endpoint,
-      commentReplyId ? { content: html, reply_comment_id: commentReplyId } : { content: html },
-      context,
-    );
-    const post = mapComment(response, ref, context, false, Boolean(commentReplyId));
-    if (!post) fail("InvalidResponse", "error.commentNotReturned", "知乎没有返回已发送的评论");
-    return { post: { ...post, replyTo: request.replyTo } };
   }
-
-  const auth = await readAuth();
-  if (!auth.xsrf) fail("AuthenticationRequired", "error.publishLoginRequired", "发布想法需要重新登录知乎");
-  const response = await apiPost("/api/v4/content/publish", {
-    action: "pin",
-    data: {
-      publish: { traceId: String(Date.now()) + "," + await flare.crypto.uuid() },
-      commentsPermission: { comment_permission: "all" },
-      extra_info: { view_permission: "all", publisher: "pc" },
-      draft: { disabled: 1 },
-      hybrid: { html, textLength: body.replace(/\s+/g, " ").length },
-    },
-  }, context);
-  if (response.message !== "success") {
-    failRemoteMessage("Remote", text(response.toast_message), "error.publishUnconfirmed", "知乎未确认发布想法");
-  }
-  const rawResult = asObject(response.data)?.result;
-  const result = asObject(rawResult) ?? parseJsonObject(text(rawResult));
-  const id = numericId(asObject(result?.publish)?.id ?? result?.id);
-  if (!id) fail("InvalidResponse", "error.publishMissingId", "知乎已确认发布，但未返回有效的想法 ID，请先刷新查看");
-  return {
-    post: {
-      key: { id: "pin:" + id, host: accountHost(context) },
-      createdAt: nowIso(),
-      content: { format: "html", value: html },
-      sourceLanguages: zhihuSourceLanguages(body),
-      detailType: "post",
-      url: ZHIHU_ORIGIN + "/pin/" + id,
-    },
-  };
+  fail("NotFound", "error.contentNotFound", "这条知乎内容不存在或已被删除");
 }
 
-function articleVoteState(target: JsonObject): boolean | undefined {
-  const relation = asObject(asObject(target.reaction)?.relation);
-  const value = relation?.vote ?? asObject(target.relationship)?.voting ?? target.voting;
-  if (value === "up" || value === 1) return true;
-  if (value === "neutral" || value === "down" || value === 0 || value === -1) return false;
-  return undefined;
+async function loadNotificationBadge(context: PluginInvocationContextV1): Promise<CountResultV1> {
+  const root = await apiGet("/api/v4/me?include=" + NOTIFICATION_BADGE_INCLUDE, context);
+  const total =
+    (numberOrUndefined(root.default_notifications_count) ?? 0) +
+    (numberOrUndefined(root.follow_notifications_count) ?? 0) +
+    (numberOrUndefined(root.vote_thank_notifications_count) ?? 0);
+  return { value: total };
+}
+
+async function completeSessionChallenge(
+  request: SessionChallengeCompleteRequestV1,
+  context: PluginInvocationContextV1,
+): Promise<SessionChallengeResultV1> {
+  const path = "/api/v4/me";
+  const probeUrl = context.origin + path;
+  const stored = await readCredentialSnapshot();
+  const baseObj = asObject(stored.value) ?? {};
+  const existingCookies = parseStoredCookies(baseObj.cookies);
+  const incomingCookies = request.cookies.cookies
+    .filter((cookie) => (cookie.sourceUrl === probeUrl || cookie.sourceUrl.startsWith(context.origin + "/")) && cookie.value)
+    .map(({ name, value }) => ({ name, value }));
+  const mergedCookies = mergeCookieUpdates(existingCookies, incomingCookies);
+  const userAgent = sanitizeUserAgent(request.userAgent) ?? sanitizeUserAgent(text(baseObj.userAgent));
+  const dc0 = cookieValue(mergedCookies, "d_c0") || text(baseObj.dc0);
+  const xsrf = cookieValue(mergedCookies, "_xsrf") || cookieValue(mergedCookies, "xsrf") || text(baseObj.xsrf);
+  if (!hasCookie(mergedCookies, "z_c0") || !dc0) {
+    return { type: "pending" };
+  }
+  const auth: AuthState = {
+    cookies: mergedCookies,
+    dc0,
+    xsrf,
+    ...(userAgent ? { userAgent } : {}),
+  };
+  const response = await hostRequest({
+    url: probeUrl,
+    cookies: mergedCookies,
+    headers: await signedHeaders(path, auth),
+  });
+  if (response.status === 401) {
+    fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
+  }
+  if (response.status === 403) {
+    const error = asObject(parseJsonObject(response.body)?.error);
+    const errorCode = text(error?.code).trim();
+    const message = text(error?.message).trim();
+    if (errorCode === "101" || /未经过验证|登录/.test(message)) {
+      fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
+    }
+    return { type: "pending" };
+  }
+  if (response.status < 200 || response.status >= 300) {
+    return { type: "pending" };
+  }
+  const root = parseJsonObject(response.body);
+  if (!root || asObject(root.error)) {
+    const error = asObject(root?.error);
+    if (text(error?.code).trim() === "101") {
+      fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
+    }
+    return { type: "pending" };
+  }
+  if (root.user_type === "guest" || !text(root.id).trim()) {
+    fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
+  }
+  const finalCookies = mergeCookieUpdates(mergedCookies, parseSetCookieHeaders(response.headers));
+  const nextCredential: JsonValue = {
+    ...baseObj,
+    cookies: finalCookies,
+    dc0: cookieValue(finalCookies, "d_c0") || dc0,
+    xsrf: cookieValue(finalCookies, "_xsrf") || xsrf,
+    ...(userAgent ? { userAgent } : {}),
+  } as JsonValue;
+  await replaceCredentialOptimistic(nextCredential, stored.revision);
+  return { type: "completed" };
+}
+
+async function readOptions(): Promise<PluginOptions> {
+  if (typeof flare?.storage?.open !== "function") return DEFAULT_OPTIONS;
+  try {
+    const snapshot = await flare.storage.open("options").read();
+    const values = asObject(snapshot?.values) ?? {};
+    const rawKeywords = text(values.blockedKeywords);
+    const blockedKeywords = rawKeywords
+      .split(/[\r\n,，]+/)
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean)
+      .slice(0, 64);
+    return {
+      hidePaidContent: typeof values.hidePaidContent === "boolean" ? values.hidePaidContent : DEFAULT_OPTIONS.hidePaidContent,
+      hideVideoItems: typeof values.hideVideoItems === "boolean" ? values.hideVideoItems : DEFAULT_OPTIONS.hideVideoItems,
+      showCommentPreviews: typeof values.showCommentPreviews === "boolean" ? values.showCommentPreviews : DEFAULT_OPTIONS.showCommentPreviews,
+      defaultAnswerSort: values.defaultAnswerSort === "updated" ? "updated" : "default",
+      defaultCommentSort: values.defaultCommentSort === "ts" ? "ts" : "score",
+      blockedKeywords,
+    };
+  } catch {
+    return DEFAULT_OPTIONS;
+  }
+}
+
+function isPaidTarget(entry: JsonObject | undefined, target: JsonObject | undefined): boolean {
+  for (const obj of [entry, target]) {
+    if (!obj) continue;
+    const type = text(obj.type).toLowerCase();
+    if (type === "market_card" || type === "paid_column" || type === "edu_card") return true;
+    if (obj.is_paid === true || obj.paid_info != null || obj.payment_info != null) return true;
+    if (asObject(obj.reaction)?.is_paid === true) return true;
+    const label = text(asObject(obj.label_info)?.text) || text(asObject(obj.tag_area)?.text);
+    if (/盐选|付费/.test(label)) return true;
+  }
+  return false;
+}
+
+function isKeywordBlocked(post: PostV1, keywords: string[]): boolean {
+  if (!keywords.length) return false;
+  const haystack = stripTags(post.content.value).toLowerCase();
+  return keywords.some((keyword) => haystack.includes(keyword));
 }
 
 function answerQuestionId(answer: JsonObject): string | undefined {
@@ -762,20 +816,22 @@ async function loadRootComments(
   context: PluginInvocationContextV1,
   orderBy: "score" | "ts" = "score",
   includeSortBanner = false,
+  options?: PluginOptions,
 ): Promise<PageV1<TimelineItemV1>> {
   if (page.direction === "newer") {
     fail("Unsupported", "error.commentsNewerUnsupported", "知乎评论不支持更新方向的分页");
   }
+  const resolvedOptions = options ?? await readOptions();
   const endpoint = "/api/v4/comment_v5/" + ref.kind + "s/" + ref.id + "/root_comment";
   const path = pagedPath(endpoint, "?order_by=" + orderBy + "&limit=" + clampLimit(page.limit), page);
   const root = await apiGet(path, context);
   const comments = asArray(root.data).map(asObject).filter((comment) => comment !== undefined);
-  // Some root-comment responses include only the reply count. Fetch previews near
-  // the top of the page without adding a request for every comment.
-  const missingPreviews = comments.filter((comment) =>
-    !asArray(comment.child_comments).length && (numberOrUndefined(comment.child_comment_count) ?? 0) > 0 &&
-    text(comment.id).trim(),
-  ).slice(0, 4);
+  const missingPreviews = resolvedOptions.showCommentPreviews
+    ? comments.filter((comment) =>
+      !asArray(comment.child_comments).length && (numberOrUndefined(comment.child_comment_count) ?? 0) > 0 &&
+      text(comment.id).trim(),
+    ).slice(0, 4)
+    : [];
   const previews = new Map(await Promise.all(missingPreviews.map(async (comment) => {
     const id = text(comment.id).trim();
     const response = await apiGet(childCommentEndpoint(id) + "?order_by=ts&limit=2", context, true)
@@ -785,8 +841,10 @@ async function loadRootComments(
   const items = comments.flatMap((comment) => {
     const post = mapComment(comment, ref, context);
     if (!post) return [];
-    const children = previews.get(text(comment.id).trim()) ?? asArray(comment.child_comments);
-    return [commentItem(post, children, context)];
+    const children = resolvedOptions.showCommentPreviews
+      ? (previews.get(text(comment.id).trim()) ?? asArray(comment.child_comments))
+      : [];
+    return [resolvedOptions.showCommentPreviews ? commentItem(post, children, context) : { type: "post" as const, post }];
   });
   if (includeSortBanner && page.direction === "refresh" && page.limit > 1 && items.length > 0) {
     const chinese = context.locale.toLowerCase().startsWith("zh");
@@ -887,13 +945,16 @@ async function loadCollection(
   context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineItemV1>> {
   if (page.direction === "newer") fail("Unsupported", "error.collectionNewerUnsupported", "知乎收藏夹不支持更新方向的分页");
+  const options = await readOptions();
   const endpoint = "/api/v4/collections/" + id + "/items";
   const path = pagedPath(endpoint, "?limit=" + clampLimit(page.limit) + "&offset=0", page);
   const root = await apiGet(path, context);
   const items: TimelineItemV1[] = [];
   for (const value of asArray(root.data)) {
-    const post = mapFeedTarget(asObject(asObject(value)?.content), context);
-    if (post) items.push({ type: "post", post });
+    const target = asObject(asObject(value)?.content);
+    if (options.hidePaidContent && isPaidTarget(asObject(value), target)) continue;
+    const post = mapFeedTarget(target, context, undefined, options);
+    if (post && !isKeywordBlocked(post, options.blockedKeywords)) items.push({ type: "post", post });
   }
   return pageFromNextUrl(root, endpoint, path, items);
 }
@@ -1018,6 +1079,7 @@ async function loadRecommend(
   page: PageRequestV1,
   context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineItemV1>> {
+  const options = await readOptions();
   const limit = clampLimit(page.limit);
   const path =
     page.direction === "older"
@@ -1027,7 +1089,7 @@ async function loadRecommend(
     fail("Validation", "error.recommendCursorInvalid", "推荐流分页游标无效");
   }
   const root = await apiGet(path, context);
-  const items = mapFeedItems(asArray(root.data), context).slice(0, 200);
+  const items = mapFeedItems(asArray(root.data), context, options).slice(0, 200);
   const paging = asObject(root.paging);
   const next = text(paging?.next).trim();
   const nextPath = recommendPagePath(next, limit);
@@ -1094,6 +1156,7 @@ async function loadHot(
   page: PageRequestV1,
   context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineItemV1>> {
+  const options = await readOptions();
   let index = parseOffset(page);
   const root = await apiGet(
     "/api/v3/feed/topstory/hot-lists/total?limit=50",
@@ -1104,7 +1167,7 @@ async function loadHot(
   const data = asArray(root.data);
   for (; index < data.length && items.length < limit; index += 1) {
     const item = mapHotItem(data[index], index + 1, context);
-    if (item) items.push({ type: "post", post: item });
+    if (item && !isKeywordBlocked(item, options.blockedKeywords)) items.push({ type: "post", post: item });
   }
   return {
     items,
@@ -1117,12 +1180,13 @@ async function loadFollowing(
   page: PageRequestV1,
   context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineItemV1>> {
+  const options = await readOptions();
   const limit = clampLimit(page.limit);
   const offset = page.direction === "older" ? parseCursorOffset(page.cursor) : 0;
   let path = "/api/v3/moments?limit=" + String(limit);
   if (offset > 0) path += "&offset=" + String(offset);
   const root = await apiGet(path, context);
-  const items = mapMomentItems(asArray(root.data), context).slice(0, 200);
+  const items = mapMomentItems(asArray(root.data), context, options).slice(0, 200);
   const paging = asObject(root.paging);
   const next = nextOffsetFromUrl(paging?.next);
   const endReached = boolOr(paging?.is_end, next === undefined);
@@ -1188,6 +1252,7 @@ function pageFromOffset<T>(
 function mapFeedItems(
   data: unknown[],
   context: PluginInvocationContextV1,
+  options: PluginOptions = DEFAULT_OPTIONS,
 ): TimelineItemV1[] {
   const items: TimelineItemV1[] = [];
   for (const value of data) {
@@ -1196,13 +1261,15 @@ function mapFeedItems(
     const type = text(entry.type);
     if (type === "feed_advert" || type === "feed_ad") continue;
     if (type === "feed_group") {
-      items.push(...mapFeedItems(asArray(entry.list), context));
+      items.push(...mapFeedItems(asArray(entry.list), context, options));
       continue;
     }
+    const target = asObject(entry.target);
+    if (options.hidePaidContent && isPaidTarget(entry, target)) continue;
     const children = asArray(entry.children);
     const thumbnail = text(asObject(children[0])?.thumbnail);
-    const post = mapFeedTarget(asObject(entry.target), context, thumbnail);
-    if (post) items.push({ type: "post", post });
+    const post = mapFeedTarget(target, context, thumbnail, options);
+    if (post && !isKeywordBlocked(post, options.blockedKeywords)) items.push({ type: "post", post });
   }
   return items;
 }
@@ -1211,6 +1278,7 @@ function mapFeedTarget(
   target: JsonObject | undefined,
   context: PluginInvocationContextV1,
   thumbnail?: string,
+  options: PluginOptions = DEFAULT_OPTIONS,
 ): PostV1 | undefined {
   if (!target) return undefined;
   const type = text(target.type);
@@ -1222,6 +1290,7 @@ function mapFeedTarget(
   }
   if (type === "pin") return mapPinPreview(target, context);
   if (type === "zvideo" || type === "video") {
+    if (options.hideVideoItems) return undefined;
     return mapVideoPreview(target, context);
   }
   if (type === "question") return mapQuestionPreview(target, context);
@@ -1268,7 +1337,7 @@ function mapAnswerPreview(
         encodeURIComponent(id)
       : "https://www.zhihu.com/answer/" + encodeURIComponent(id),
     favouritesCount: voteCount,
-    actions: contentActions(target, articleVoteState(target), voteCount),
+    actions: readOnlyVoteActions(voteCount),
     repliesCount: numberOrUndefined(target.comment_count),
   } as PostV1;
 }
@@ -1309,7 +1378,7 @@ function mapArticlePreview(
     mediaClickPolicy: "openTarget",
     url: "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(id),
     favouritesCount: voteCount,
-    actions: contentActions(target, articleVoteState(target), voteCount),
+    actions: readOnlyVoteActions(voteCount),
     repliesCount: numberOrUndefined(target.comment_count),
   } as PostV1;
 }
@@ -1325,8 +1394,6 @@ function mapPinPreview(
   const title = pinTitle(target) || (excerpt ? "" : pinLabel(context));
   const keyId = "pin:" + id;
   const voteCount = numberOrUndefined(target.like_count ?? target.reaction_count);
-  const virtuals = asObject(target.virtuals);
-  const liked = virtuals?.is_liked ?? virtuals?.isLiked ?? target.is_liked;
   return {
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
@@ -1340,7 +1407,7 @@ function mapPinPreview(
     mediaClickPolicy: "openTarget",
     url: ZHIHU_ORIGIN + "/pin/" + id,
     favouritesCount: voteCount,
-    actions: contentActions(target, typeof liked === "boolean" ? liked : undefined, voteCount),
+    actions: readOnlyVoteActions(voteCount),
     repliesCount: numberOrUndefined(target.comment_count),
   } as PostV1;
 }
@@ -1464,6 +1531,7 @@ function mapHotItem(
 function mapMomentItems(
   data: unknown[],
   context: PluginInvocationContextV1,
+  options: PluginOptions = DEFAULT_OPTIONS,
 ): TimelineItemV1[] {
   const items: TimelineItemV1[] = [];
   for (const value of data) {
@@ -1472,11 +1540,14 @@ function mapMomentItems(
     const type = text(entry.type);
     if (type === "feed_advert" || type === "feed_ad") continue;
     if (type === "feed_group") {
-      items.push(...mapMomentItems(asArray(entry.list), context));
+      items.push(...mapMomentItems(asArray(entry.list), context, options));
       continue;
     }
-    const item = mapMoment(entry, context);
-    if (item) items.push(item);
+    if (options.hidePaidContent && isPaidTarget(entry, asObject(entry.target))) continue;
+    const item = mapMoment(entry, context, options);
+    if (item && (item.type !== "post" || !isKeywordBlocked(item.post, options.blockedKeywords))) {
+      items.push(item);
+    }
   }
   return items;
 }
@@ -1484,6 +1555,7 @@ function mapMomentItems(
 function mapMoment(
   entry: JsonObject,
   context: PluginInvocationContextV1,
+  options: PluginOptions = DEFAULT_OPTIONS,
 ): TimelineItemV1 | undefined {
   const target = asObject(entry.target);
   if (!target) return undefined;
@@ -1503,6 +1575,7 @@ function mapMoment(
   } else if (targetType === "question") {
     post = mapQuestionPreview(target, context);
   } else if (targetType === "zvideo" || targetType === "video") {
+    if (options.hideVideoItems) return undefined;
     post = mapVideoPreview(target, context);
   }
   if (!post) return undefined;
@@ -1840,14 +1913,6 @@ function mapAuthor(
   };
 }
 
-function relationOf(member: JsonObject, key: EntityKeyV1): RelationV1 {
-  return {
-    profileKey: key,
-    following: boolOr(member.is_following, false),
-    followedBy: boolOr(member.is_followed, false),
-  };
-}
-
 async function fetchMember(
   id: string,
   context: PluginInvocationContextV1,
@@ -1894,25 +1959,14 @@ async function apiGet(
   context: PluginInvocationContextV1,
   allowNotFound = false,
 ): Promise<JsonObject> {
-  const result = await apiRequest("GET", path, undefined, context, allowNotFound);
+  const result = await apiRequest("GET", path, context, allowNotFound);
   if (!result) fail("NotFound", "error.notFound", "知乎内容不存在");
   return result;
 }
 
-async function apiPost(
-  path: string,
-  body: JsonObject,
-  context: PluginInvocationContextV1,
-): Promise<JsonObject> {
-  const result = await apiRequest("POST", path, body, context, false);
-  if (!result) fail("Remote", "error.emptyResult", "知乎没有返回结果");
-  return result;
-}
-
 async function apiRequest(
-  method: "GET" | "POST" | "DELETE",
+  method: "GET",
   path: string,
-  body: JsonObject | undefined,
   context: PluginInvocationContextV1,
   allowNotFound: boolean,
 ): Promise<JsonObject | undefined> {
@@ -1921,9 +1975,9 @@ async function apiRequest(
     method,
     url: context.origin + path,
     cookies: auth.cookies,
-    headers: signedHeaders(path, auth, method === "POST"),
-    body: body === undefined ? undefined : { type: "json", value: body as JsonValue },
+    headers: await signedHeaders(path, auth),
   });
+  await syncResponseCookies(response.headers, context);
   if (response.status === 401) {
     fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
   }
@@ -1952,13 +2006,20 @@ async function apiRequest(
     if (errorCode === "101" || /未经过验证|登录/.test(message)) {
       fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
     }
+    if (context.scope === "account") {
+      const challengeUrl = approvedChallengeUrl(text(error?.redirect), context.origin);
+      throw flare.error({
+        code: "ChallengeRequired",
+        message: { key: "error.challengeRequired", fallback: "知乎要求完成安全验证后才能继续阅读" },
+        challenge: { url: challengeUrl },
+      });
+    }
     failRemoteMessage("Remote", "", "error.blocked", "知乎风控拦截了请求，请稍后再试或重新登录", errorCode || undefined);
   }
   if (response.status < 200 || response.status >= 300) {
     fail("Remote", "error.httpStatus", "知乎接口返回错误（{status}）", { status: response.status });
   }
   if (response.status === 204 || !response.body.trim()) {
-    if (method !== "GET") return {};
     fail("InvalidResponse", "error.emptyBody", "知乎没有返回内容");
   }
   const root = parseJsonObject(response.body);
@@ -1970,9 +2031,116 @@ async function apiRequest(
     if (errorCode === "101" || /未经过验证|登录/.test(message)) {
       fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
     }
+    if (context.scope === "account" && (errorCode === "40362" || errorCode === "40352" || /异常|验证/.test(message))) {
+      const challengeUrl = approvedChallengeUrl(text(error.redirect), context.origin);
+      throw flare.error({
+        code: "ChallengeRequired",
+        message: { key: "error.challengeRequired", fallback: "知乎要求完成安全验证后才能继续阅读" },
+        challenge: { url: challengeUrl },
+      });
+    }
     failRemoteMessage("Remote", message, "error.remote", "知乎接口返回错误", errorCode || undefined);
   }
   return root;
+}
+
+function approvedChallengeUrl(raw: string, origin: string): string {
+  const trimmed = raw.trim().split("#")[0];
+  if (
+    trimmed &&
+    (trimmed === origin || trimmed.startsWith(origin + "/")) &&
+    !/[\s\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return origin + "/";
+}
+
+function sanitizeUserAgent(value: string | undefined): string | undefined {
+  const clean = (value ?? "").trim();
+  if (!clean || clean.length > 1024 || /[\u0000-\u001f\u007f]/.test(clean)) return undefined;
+  return clean;
+}
+
+function parseSetCookieHeaders(headers: Record<string, string[]>): ZhihuCookie[] {
+  const updates: ZhihuCookie[] = [];
+  for (const [headerName, values] of Object.entries(headers)) {
+    if (headerName.toLowerCase() !== "set-cookie") continue;
+    for (const raw of values) {
+      const pair = raw.split(";", 1)[0];
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      if (!SESSION_COOKIE_NAMES.has(name) || !value) continue;
+      updates.push({ name, value });
+    }
+  }
+  return updates;
+}
+
+function mergeCookieUpdates(existing: ZhihuCookie[], updates: ZhihuCookie[]): ZhihuCookie[] {
+  if (!updates.length) return existing;
+  const map = new Map<string, string>();
+  for (const cookie of existing) map.set(cookie.name, cookie.value);
+  for (const cookie of updates) map.set(cookie.name, cookie.value);
+  return [...map.entries()].map(([name, value]) => ({ name, value }));
+}
+
+async function readCredentialSnapshot(): Promise<{ value: JsonValue; revision?: string }> {
+  try {
+    const snapshot = await flare.credential.read({ withRevision: true });
+    if (snapshot && typeof snapshot === "object" && "value" in snapshot && typeof snapshot.revision === "string") {
+      return snapshot;
+    }
+    return { value: snapshot as unknown as JsonValue };
+  } catch {
+    return { value: await flare.credential.read() };
+  }
+}
+
+async function replaceCredentialOptimistic(value: JsonValue, revision?: string): Promise<void> {
+  if (revision) {
+    const replaced = await flare.credential.replace(value, { expectedRevision: revision });
+    if (replaced) return;
+    const latest = await readCredentialSnapshot();
+    if (latest.revision) {
+      await flare.credential.replace(value, { expectedRevision: latest.revision });
+      return;
+    }
+  }
+  await flare.credential.replace(value);
+}
+
+async function syncResponseCookies(
+  headers: Record<string, string[]>,
+  context: PluginInvocationContextV1,
+): Promise<void> {
+  if (context.scope !== "account" || !context.credentialAvailable) return;
+  const updates = parseSetCookieHeaders(headers);
+  if (!updates.length) return;
+  try {
+    const snapshot = await readCredentialSnapshot();
+    const stored = asObject(snapshot.value);
+    if (!stored) return;
+    const existing = parseStoredCookies(stored.cookies);
+    const changed = updates.some((u) => cookieValue(existing, u.name) !== u.value);
+    if (!changed) return;
+    const merged = mergeCookieUpdates(existing, updates);
+    const next: JsonValue = {
+      ...stored,
+      cookies: merged,
+      dc0: cookieValue(merged, "d_c0") || text(stored.dc0),
+      xsrf: cookieValue(merged, "_xsrf") || text(stored.xsrf),
+    } as JsonValue;
+    if (snapshot.revision) {
+      await flare.credential.replace(next, { expectedRevision: snapshot.revision });
+    } else {
+      await flare.credential.replace(next);
+    }
+  } catch {
+    // Best-effort cookie sync should never break a completed read.
+  }
 }
 
 async function readAuth(): Promise<AuthState> {
@@ -1990,13 +2158,14 @@ async function readAuth(): Promise<AuthState> {
     text(stored.xsrf) ||
     cookieValue(cookies, "_xsrf") ||
     cookieValue(cookies, "xsrf");
+  const userAgent = sanitizeUserAgent(text(stored.userAgent));
   const userId = text(stored.userId).trim();
   const urlToken = text(stored.urlToken).trim();
   if (userId && urlToken) {
     URL_TOKEN_CACHE.set(userId, urlToken);
     URL_TOKEN_CACHE.set(urlToken, urlToken);
   }
-  return { cookies, dc0, xsrf };
+  return { cookies, dc0, xsrf, ...(userAgent ? { userAgent } : {}) };
 }
 
 function parseStoredCookies(value: unknown): ZhihuCookie[] {
@@ -2012,22 +2181,21 @@ function parseStoredCookies(value: unknown): ZhihuCookie[] {
   return cookies;
 }
 
-function signedHeaders(
+async function signedHeaders(
   path: string,
   auth: AuthState,
-  post: boolean,
-): Record<string, string> {
+): Promise<Record<string, string>> {
+  const digest = await flare.crypto.md5(ZSE93 + "+" + path + "+" + auth.dc0);
   const headers: Record<string, string> = {
     Accept: "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9",
     Referer: ZHIHU_ORIGIN + "/",
-    "User-Agent": USER_AGENT,
+    "User-Agent": auth.userAgent || USER_AGENT,
     "x-requested-with": "fetch",
     "x-zse-93": ZSE93,
-    "x-zse-96": "2.0_" + encryptZseV4(md5Hex(ZSE93 + "+" + path + "+" + auth.dc0)),
+    "x-zse-96": "2.0_" + encryptZseV4(digest),
   };
   if (auth.xsrf) headers["x-xsrftoken"] = auth.xsrf;
-  if (post) headers["Content-Type"] = "application/json";
   return headers;
 }
 
@@ -2637,104 +2805,6 @@ function writeU32Be(value: number, bytes: Uint8Array, offset: number): void {
   bytes[offset + 2] = (value >>> 8) & 255;
   bytes[offset + 3] = value & 255;
 }
-
-function md5Hex(value: string): string {
-  const message = utf8Bytes(value);
-  const bitLengthLow = (message.length << 3) >>> 0;
-  const bitLengthHigh = Math.floor(message.length / 536870912) >>> 0;
-  const paddedLength = (Math.floor((message.length + 8) / 64) + 1) * 64;
-  const padded = new Uint8Array(paddedLength);
-  padded.set(message);
-  padded[message.length] = 0x80;
-  for (let index = 0; index < 4; index += 1) {
-    padded[paddedLength - 8 + index] = (bitLengthLow >>> (8 * index)) & 255;
-    padded[paddedLength - 4 + index] = (bitLengthHigh >>> (8 * index)) & 255;
-  }
-  let a0 = 0x67452301;
-  let b0 = 0xefcdab89;
-  let c0 = 0x98badcfe;
-  let d0 = 0x10325476;
-  const words = new Array<number>(16);
-  for (let offset = 0; offset < padded.length; offset += 64) {
-    for (let index = 0; index < 16; index += 1) {
-      const wordOffset = offset + index * 4;
-      words[index] =
-        padded[wordOffset] |
-        (padded[wordOffset + 1] << 8) |
-        (padded[wordOffset + 2] << 16) |
-        (padded[wordOffset + 3] << 24);
-    }
-    let a = a0;
-    let b = b0;
-    let c = c0;
-    let d = d0;
-    for (let index = 0; index < 64; index += 1) {
-      let f: number;
-      let g: number;
-      if (index < 16) {
-        f = (b & c) | (~b & d);
-        g = index;
-      } else if (index < 32) {
-        f = (d & b) | (~d & c);
-        g = (5 * index + 1) % 16;
-      } else if (index < 48) {
-        f = b ^ c ^ d;
-        g = (3 * index + 5) % 16;
-      } else {
-        f = c ^ (b | ~d);
-        g = (7 * index) % 16;
-      }
-      const nextD = c;
-      c = b;
-      b = (b + rotateLeft((a + f + MD5_K[index] + words[g]) >>> 0, MD5_S[index])) >>> 0;
-      a = d;
-      d = nextD;
-    }
-    a0 = (a0 + a) >>> 0;
-    b0 = (b0 + b) >>> 0;
-    c0 = (c0 + c) >>> 0;
-    d0 = (d0 + d) >>> 0;
-  }
-  return (
-    littleEndianHex(a0) +
-    littleEndianHex(b0) +
-    littleEndianHex(c0) +
-    littleEndianHex(d0)
-  );
-}
-
-const MD5_S = [
-  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5,
-  9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11,
-  16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10,
-  15, 21,
-];
-
-const MD5_K = (() => {
-  const table = new Array<number>(64);
-  for (let index = 0; index < 64; index += 1) {
-    table[index] = Math.floor(
-      Math.abs(Math.sin(index + 1)) * 4294967296,
-    ) >>> 0;
-  }
-  return table;
-})();
-
-function littleEndianHex(value: number): string {
-  const bytes = [
-    value & 255,
-    (value >>> 8) & 255,
-    (value >>> 16) & 255,
-    (value >>> 24) & 255,
-  ];
-  let output = "";
-  for (const byte of bytes) {
-    output += HEX[byte >>> 4] + HEX[byte & 15];
-  }
-  return output;
-}
-
-const HEX = "0123456789abcdef";
 
 function utf8Bytes(value: string): Uint8Array {
   const bytes: number[] = [];

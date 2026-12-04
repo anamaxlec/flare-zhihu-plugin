@@ -1,21 +1,30 @@
 {
-  "$schema": "https://unpkg.com/flare-plugin-sdk@0.1.0-beta.11/skill/flare-plugin/manifest.schema.json",
+  "$schema": "https://unpkg.com/flare-plugin-sdk@0.1.0-beta.13/skill/flare-plugin/manifest.schema.json",
   "schemaVersion": 1,
   "apiVersion": 2,
   "id": "dev.maxlec.zhihu",
-  "version": "0.1.12",
+  "version": "0.2.0",
   "defaultLocale": "zh-Hans",
   "name": { "key": "plugin.name", "fallback": "Zhihu" },
   "description": { "key": "plugin.description", "fallback": "Zhihu hot list, recommendations and answers" },
   "permissions": {
     "mediaNetwork": true
   },
+  "settings": {
+    "entry": "settings/index.html",
+    "bridgeVersion": 1
+  },
   "platform": {
     "id": "zhihu",
     "name": { "key": "platform.name", "fallback": "Zhihu" },
-    "detector": {
-      "priority": 0
-    },
+    "recommendedOrigins": [
+      {
+        "origin": "https://www.zhihu.com",
+        "name": { "key": "platform.name", "fallback": "Zhihu" },
+        "description": { "key": "plugin.description", "fallback": "Zhihu hot list, recommendations and answers" }
+      }
+    ],
+    "allowCustomOrigin": false,
     "loginMethods": [
       {
         "id": "browser",
@@ -29,7 +38,9 @@
               "cookies": [
                 { "name": "z_c0", "required": true },
                 { "name": "d_c0", "required": true },
-                { "name": "_xsrf", "required": false }
+                { "name": "_xsrf", "required": false },
+                { "name": "SESSIONID", "required": false },
+                { "name": "KLBRSID", "required": false }
               ]
             }
           ]
@@ -41,6 +52,23 @@
         "operations": {
           "negotiate": {}
         }
+      },
+      "flare.datasource.session-challenge/v1": {
+        "operations": {
+          "complete": {}
+        },
+        "challengeProbes": [
+          {
+            "url": "$accountOrigin/api/v4/me",
+            "cookies": [
+              { "name": "z_c0", "required": true },
+              { "name": "d_c0", "required": true },
+              { "name": "_xsrf", "required": false },
+              { "name": "SESSIONID", "required": false },
+              { "name": "KLBRSID", "required": false }
+            ]
+          }
+        ]
       },
       "flare.datasource.timeline/v1": {
         "operations": {
@@ -60,8 +88,7 @@
           "detail": {},
           "context": { "directions": ["refresh", "older"] },
           "contextTabs": {},
-          "contextPage": { "directions": ["refresh", "older"] },
-          "mutate": {}
+          "contextPage": { "directions": ["refresh", "older"] }
         }
       },
       "flare.datasource.tab-catalog/v1": {
@@ -71,7 +98,8 @@
       },
       "flare.datasource.notification/v1": {
         "operations": {
-          "page": { "directions": ["refresh", "older"] }
+          "page": { "directions": ["refresh", "older"] },
+          "badge": {}
         },
         "notificationFilters": ["all"]
       },
@@ -84,9 +112,6 @@
           "discoverHashtags": { "directions": ["refresh"] }
         }
       },
-      "flare.datasource.compose/v1": {
-        "operations": { "publish": {} }
-      },
       "flare.datasource.profile/v1": {
         "operations": {
           "byId": {},
@@ -95,18 +120,7 @@
           "following": {},
           "followers": {}
         }
-      },
-      "flare.datasource.relation/v1": {
-        "operations": {
-          "state": {},
-          "mutate": {}
-        },
-        "relationActions": ["follow"]
       }
-    },
-    "composeDefaults": {
-      "text": { "maxLength": 1000 },
-      "visibility": { "allowed": ["public"], "default": "public" }
     },
     "timelines": [
       {
@@ -154,6 +168,32 @@
         "origin": "$accountOrigin",
         "path": [
           { "type": "literal", "value": "question" },
+          { "type": "capture", "name": "id" }
+        ],
+        "target": { "type": "Post", "value": "{id}" }
+      },
+      {
+        "origin": "$accountOrigin",
+        "path": [
+          { "type": "literal", "value": "question" },
+          { "type": "capture", "name": "qid" },
+          { "type": "literal", "value": "answer" },
+          { "type": "capture", "name": "aid" }
+        ],
+        "target": { "type": "Post", "value": "{aid}" }
+      },
+      {
+        "origin": "$accountOrigin",
+        "path": [
+          { "type": "literal", "value": "answer" },
+          { "type": "capture", "name": "id" }
+        ],
+        "target": { "type": "Post", "value": "{id}" }
+      },
+      {
+        "origin": "$accountOrigin",
+        "path": [
+          { "type": "literal", "value": "pin" },
           { "type": "capture", "name": "id" }
         ],
         "target": { "type": "Post", "value": "{id}" }

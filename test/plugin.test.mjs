@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
@@ -6,10 +7,6 @@ import vm from "node:vm";
 const pluginPath = fileURLToPath(new URL("../plugin.js", import.meta.url));
 const source = await readFile(pluginPath, "utf8");
 const requests = [];
-let following = false;
-let pinLiked = false;
-let answerVote = "neutral";
-let articleVote = 0;
 let answerCommentsUnavailable = false;
 const pinId = "2050290260991534603";
 const longQuestionId = "2089437755591713926";
@@ -39,6 +36,16 @@ const cookies = [
   { name: "d_c0", value: "dummy" },
   { name: "_xsrf", value: "xsrf-value" },
 ];
+let storedCredential = {
+  cookies: [...cookies],
+  dc0: "dummy",
+  xsrf: "xsrf-value",
+  userId: zhihuUserId,
+  urlToken: "alice",
+};
+let credentialRevision = "rev-1";
+const storageState = new Map();
+let storageRevision = 1;
 
 const context = {
   origin: "https://www.zhihu.com",
@@ -82,6 +89,9 @@ function route(request) {
       url_token: "alice",
       user_type: "people",
       avatar_url: "https://pic1.zhimg.com/avatar.jpg",
+      default_notifications_count: 3,
+      follow_notifications_count: 1,
+      vote_thank_notifications_count: 2,
     });
   }
   if (path === "/api/v4/members/abc/pins") {
@@ -92,13 +102,7 @@ function route(request) {
   }
   if (path === "/api/v4/pins/" + pinId) {
     assert.equal(search, "?include=topics");
-    return json({ ...pinBody, like_count: pinLiked ? 4 : 3, virtuals: { is_liked: pinLiked } });
-  }
-  if (path === "/api/v4/pins/" + pinId + "/voters/up") {
-    assert.ok(request.method === "POST" || request.method === "DELETE");
-    assert.equal(request.body, undefined);
-    pinLiked = request.method === "POST";
-    return json({ is_liked: pinLiked, liked_count: pinLiked ? 4 : 3 });
+    return json({ ...pinBody, like_count: 3, virtuals: { is_liked: false } });
   }
   if (path === "/api/v4/comment_v5/pins/" + pinId + "/root_comment") {
     const second = search.includes("offset=");
@@ -191,35 +195,6 @@ function route(request) {
       },
     });
   }
-  if (path === "/api/v4/answers/123/voters") {
-    assert.equal(request.method, "POST");
-    answerVote = request.body.value.type;
-    assert.ok(answerVote === "up" || answerVote === "neutral");
-    return json({ voteup_count: answerVote === "up" ? 43 : 42 });
-  }
-  if (path === "/api/v4/articles/789/voters") {
-    assert.equal(request.method, "POST");
-    articleVote = request.body.value.voting;
-    assert.ok(articleVote === 1 || articleVote === 0);
-    return json({ voteup_count: articleVote === 1 ? 10 : 9 });
-  }
-  if (path === "/api/v4/content/publish") {
-    assert.equal(request.method, "POST");
-    assert.equal(request.headers["x-xsrftoken"], "xsrf-value");
-    assert.equal(request.body.value.action, "pin");
-    const data = request.body.value.data;
-    assert.equal(data.hybrid.html, "<p>新想法 &amp; 测试</p><p>第二段</p>");
-    assert.ok(data.publish.traceId.endsWith(",00000000-0000-4000-8000-000000000000"));
-    return json({
-      message: "success",
-      data: { result: JSON.stringify({ publish: { id: pinId } }) },
-    });
-  }
-  if (path === "/api/v4/comment_v5/pins/" + pinId + "/comment") {
-    assert.equal(request.method, "POST");
-    assert.equal(request.body.value.content, "<p>&lt;测试评论&gt;</p>");
-    return json({ id: "new-comment", created_time: 1700000500, content: request.body.value.content });
-  }
   if (path === "/api/v3/feed/topstory/hot-lists/total") {
     const response = json({
       data: [
@@ -306,7 +281,6 @@ function route(request) {
       image_url: "https://pic1.zhimg.com/article-cover.jpg",
       created: 1700000500,
       voteup_count: 9,
-      relationship: { voting: articleVote },
       comment_count: 2,
     });
   }
@@ -381,7 +355,6 @@ function route(request) {
         '<p>正文</p><img src="data:image/gif;base64,AAAA" data-original="//pic1.zhimg.com/real.jpg"><script>alert(1)</script>',
       created_time: 1700000000,
       voteup_count: 42,
-      reaction: { relation: { vote: answerVote } },
       comment_count: 7,
     });
   }
@@ -457,7 +430,7 @@ function route(request) {
       follower_count: 10,
       following_count: 5,
       answer_count: 3,
-      is_following: following,
+      is_following: false,
       is_followed: false,
     });
   }
@@ -491,10 +464,6 @@ function route(request) {
       paging: { is_end: true },
     });
   }
-  if (path === "/api/v4/members/abc/followers" && request.method === "POST") {
-    following = true;
-    return { status: 204, headers: {}, body: "" };
-  }
   return {
     status: 404,
     headers: {},
@@ -508,21 +477,46 @@ const sandbox = {
     definitions.push(definition);
   },
   flare: {
+    storage: {
+      open(namespace) {
+        return {
+          async read() {
+            const values = Object.fromEntries(storageState.get(namespace) ?? new Map());
+            return { values, revision: "srev-" + storageRevision };
+          },
+          async write({ set, remove }) {
+            const bucket = storageState.get(namespace) ?? new Map();
+            if (set) {
+              for (const [k, v] of Object.entries(set)) bucket.set(k, v);
+            }
+            if (remove) {
+              for (const k of remove) bucket.delete(k);
+            }
+            storageState.set(namespace, bucket);
+            storageRevision += 1;
+            return { revision: "srev-" + storageRevision };
+          },
+        };
+      },
+    },
     http: { request: async (request) => route(request) },
     credential: {
-      read: async () => ({
-        cookies,
-        dc0: "dummy",
-        xsrf: "xsrf-value",
-        userId: zhihuUserId,
-        urlToken: "alice",
-      }),
-      replace: async () => true,
+      read: async (options) =>
+        options?.withRevision
+          ? { value: structuredClone(storedCredential), revision: credentialRevision }
+          : structuredClone(storedCredential),
+      replace: async (value, options) => {
+        if (options?.expectedRevision && options.expectedRevision !== credentialRevision) return false;
+        storedCredential = structuredClone(value);
+        credentialRevision = "rev-" + (Number(credentialRevision.split("-")[1]) + 1);
+        return true;
+      },
     },
     crypto: {
       randomHex: async (size) => "ab".repeat(size),
       uuid: async () => "00000000-0000-4000-8000-000000000000",
-      sha256: async () => "00".repeat(32),
+      sha256: async (v) => createHash("sha256").update(v).digest("hex"),
+      md5: async (v) => createHash("md5").update(v).digest("hex"),
     },
     locale: { current: async () => "zh-Hans" },
     error(value) {
@@ -530,6 +524,7 @@ const sandbox = {
       error.code = value.code;
       if (value.retryAfterSeconds !== undefined) error.retryAfterSeconds = value.retryAfterSeconds;
       if (value.remoteCode !== undefined) error.remoteCode = value.remoteCode;
+      if (value.challenge !== undefined) error.challenge = value.challenge;
       error.wireMessage = value.message;
       return error;
     },
@@ -543,17 +538,27 @@ const plugin = definitions[0];
 const manifest = JSON.parse(
   await readFile(new URL("../manifest.json", import.meta.url), "utf8"),
 );
+// C1: Verify strictly read-only capabilities (no compose, relation, or post.mutate)
+assert.equal(manifest.platform.capabilities["flare.datasource.compose/v1"], undefined);
+assert.equal(manifest.platform.capabilities["flare.datasource.relation/v1"], undefined);
+assert.equal(manifest.platform.capabilities["flare.datasource.post/v1"].operations.mutate, undefined);
+assert.equal(plugin.capabilities.compose, undefined);
+assert.equal(plugin.capabilities.relation, undefined);
+assert.equal(plugin.capabilities.post.mutate, undefined);
+assert.equal(manifest.platform.allowCustomOrigin, false);
+assert.equal(manifest.platform.recommendedOrigins[0].origin, "https://www.zhihu.com");
+assert.equal(manifest.settings.entry, "settings/index.html");
+
 const services = {
   "flare.datasource.account-capabilities/v1": plugin.capabilities.accountCapabilities,
+  "flare.datasource.session-challenge/v1": plugin.capabilities.sessionChallenge,
   "flare.datasource.timeline/v1": plugin.capabilities.timeline,
   "flare.datasource.article/v1": plugin.capabilities.article,
   "flare.datasource.post/v1": plugin.capabilities.post,
   "flare.datasource.tab-catalog/v1": plugin.capabilities.tabCatalog,
   "flare.datasource.notification/v1": plugin.capabilities.notification,
   "flare.datasource.search/v1": plugin.capabilities.search,
-  "flare.datasource.compose/v1": plugin.capabilities.compose,
   "flare.datasource.profile/v1": plugin.capabilities.profile,
-  "flare.datasource.relation/v1": plugin.capabilities.relation,
 };
 assert.equal(manifest.platform.loginMethods[0].id, "browser");
 assert.equal(typeof plugin.login.browser.check, "function");
@@ -595,24 +600,6 @@ for (const key of textKeys) {
   assert.equal(typeof enLocale[key], "string", "missing en locale key " + key);
 }
 
-assert.equal(
-  JSON.stringify(plugin.detector.detect({ origin: "https://www.zhihu.com" }, context)),
-  JSON.stringify({
-    match: "exact",
-    canonicalOrigin: "https://www.zhihu.com",
-    software: "Zhihu",
-    instance: {
-      domain: "www.zhihu.com",
-      title: "知乎",
-      description: "Zhihu hot list, recommendations and answers",
-    },
-  }),
-);
-assert.equal(
-  plugin.detector.detect({ origin: "https://example.com" }, context).match,
-  "none",
-);
-
 const loginContext = { ...context, scope: "login" };
 const loginRequest = { methodId: "browser", origin: context.origin, flowId: "flow" };
 const loginStart = await plugin.login.browser.begin(loginRequest, loginContext);
@@ -628,6 +615,7 @@ assert.equal(loginStart.startUrl, manifestStartUrl);
 const login = await plugin.login.browser.check(
   {
     ...loginRequest,
+    userAgent: "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/135.0.0.0 Mobile Safari/537.36",
     cookies: {
       cookies: cookieLogin.probes.flatMap((probe) => {
         const sourceUrl = probe.url.replace("$accountOrigin", loginContext.origin);
@@ -640,6 +628,7 @@ const login = await plugin.login.browser.check(
   loginContext,
 );
 assert.equal(login.type, "success");
+assert.equal(login.value.credential.userAgent, "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/135.0.0.0 Mobile Safari/537.36");
 assert.equal(login.value.accountId, zhihuUserId);
 assert.equal(login.value.profile.key.id, zhihuUserId);
 assert.equal(login.value.profile.handle, "alice");
@@ -878,24 +867,6 @@ const followingPage = await plugin.capabilities.profile.following(
 assert.equal(followingPage.items.length, 1);
 assert.equal(followingPage.items[0].handle, "carol");
 
-const relation = await plugin.capabilities.relation.state(
-  { key: { id: "abc", host: "www.zhihu.com" } },
-  context,
-);
-assert.equal(relation.following, false);
-assert.equal(relation.followedBy, false);
-
-const mutation = await plugin.capabilities.relation.mutate(
-  {
-    key: { id: "abc", host: "www.zhihu.com" },
-    action: "Follow",
-    parameters: {},
-  },
-  context,
-);
-assert.equal(mutation.type, "updatedRelation");
-assert.equal(mutation.relation.following, true);
-
 const refresh = { direction: "refresh", limit: 20, parameters: {} };
 const older = (cursor) => ({ ...refresh, direction: "older", cursor });
 
@@ -1115,32 +1086,57 @@ assert.equal(discoveryAuthors.items[0].handle, "alice");
 const discoveryPosts = await plugin.capabilities.search.discoverPosts({ query: "", page: refresh }, context);
 assert.equal(discoveryPosts.items[0].post.key.id, questionKey.id);
 
-for (const [key, count] of [[pinPreview.key, 4], [recommend.items[0].post.key, 43], [articleDetail.key, 10]]) {
-  const mutate = (action) => plugin.capabilities.post.mutate({ key, action, parameters: {} }, context);
-  const liked = await mutate("Favourite");
-  assert.equal(liked.post.key.id, key.id);
-  assert.equal(liked.post.actions[0].action, "Unfavourite");
-  assert.equal(liked.post.actions[0].count, count);
-  assert.equal(liked.post.actions[1].action, "Reply");
-  const undone = await mutate("Unfavourite");
-  assert.equal(undone.post.actions[0].action, "Favourite");
-  assert.equal(undone.post.actions[0].count, count - 1);
-}
+// Read-only counter actions only (C1)
+assert.equal(recommend.items[0].post.actions.length, 1);
+assert.equal(recommend.items[0].post.actions[0].action, "Favourite");
+assert.equal(recommend.items[0].post.actions[0].enabled, false);
+assert.equal(recommend.items[0].post.actions[0].count, 42);
 
-const compose = { visibility: "public", languages: [], assets: [], sensitive: false };
-const published = await plugin.capabilities.compose.publish({
-  ...compose, text: "新想法 & 测试\n第二段",
+// Notification badge (v2 read-only)
+const badge = await plugin.capabilities.notification.badge({}, context);
+assert.equal(badge.value, 6);
+
+// Deep link bare numeric answer resolution
+const deepLinkAnswer = await plugin.capabilities.post.detail({ key: { id: "123", host: "www.zhihu.com" } }, context);
+assert.equal(deepLinkAnswer.post.key.id, "123");
+assert.equal(deepLinkAnswer.post.url, "https://www.zhihu.com/question/456/answer/123");
+const deepLinkAnswerTabs = await plugin.capabilities.post.contextTabs({ key: { id: "123", host: "www.zhihu.com" } }, context);
+assert.deepEqual(Array.from(deepLinkAnswerTabs.tabs, (t) => t.id), ["comments"]);
+
+// Storage options: hidePaidContent, hideVideoItems, blockedKeywords, defaultAnswerSort, defaultCommentSort, showCommentPreviews
+await sandbox.flare.storage.open("options").write({
+  set: {
+    hidePaidContent: true,
+    hideVideoItems: true,
+    showCommentPreviews: false,
+    defaultAnswerSort: "updated",
+    defaultCommentSort: "ts",
+    blockedKeywords: "Flutter",
+  },
+});
+const filteredRecommend = await plugin.capabilities.timeline.page({
+  timelineId: "recommend", page: refresh, parameters: {},
 }, context);
-assert.equal(published.post.key.id, "pin:" + pinId);
-assert.equal(published.post.detailType, "post");
-const publishedComment = await plugin.capabilities.compose.publish({
-  ...compose, text: "<测试评论>", replyTo: pinPreview.key,
-}, context);
-assert.equal(publishedComment.post.key.id, "comment:new-comment");
-assert.equal(publishedComment.post.replyTo.id, pinPreview.key.id);
-await assert.rejects(plugin.capabilities.compose.publish({
-  ...compose, text: "不支持附件", assets: [{ handle: "asset" }],
-}, context), { code: "Unsupported" });
+assert.equal(filteredRecommend.items.length, 0);
+const qTabsCustom = await plugin.capabilities.post.contextTabs({ key: questionKey }, context);
+assert.equal(qTabsCustom.tabs[0].filter.defaultOptionId, "updated");
+const cTabsCustom = await plugin.capabilities.post.contextTabs({ key: nativeAnswerKey }, context);
+assert.equal(cTabsCustom.tabs[0].filter.defaultOptionId, "ts");
+const noPreviewComments = await plugin.capabilities.post.contextPage(
+  { key: nativeAnswerKey, tabId: "comments", filterId: "ts", page: refresh },
+  context,
+);
+assert.equal(noPreviewComments.items[0].presentation, undefined);
+await sandbox.flare.storage.open("options").write({
+  set: {
+    hidePaidContent: false,
+    hideVideoItems: false,
+    showCommentPreviews: true,
+    defaultAnswerSort: "default",
+    defaultCommentSort: "score",
+    blockedKeywords: "",
+  },
+});
 
 overrideRoute = (request) => {
   const { pathname } = new URL(request.url);
@@ -1160,19 +1156,22 @@ overrideRoute = (request) => {
     });
   }
   if (pathname === "/api/v3/feed/topstory/recommend") {
-    return json({
-      data: [{
-        type: "feed_group",
-        list: [1, 2, 3].map((n) => ({
-          type: "feed",
-          target: { type: "answer", id: String(910 + n), question: { title: "问题 " + n }, excerpt: "摘要" },
-        })),
-      }],
-      paging: { is_end: true },
-    });
-  }
-  if (pathname === "/api/v4/pins/" + pinId + "/voters/up") {
-    return json({ is_liked: true, like_count: 99 });
+    return {
+      ...json({
+        data: [{
+          type: "feed_group",
+          list: [1, 2, 3].map((n) => ({
+            type: "feed",
+            target: { type: "answer", id: String(910 + n), question: { title: "问题 " + n }, excerpt: "摘要" },
+          })),
+        }],
+        paging: { is_end: true },
+      }),
+      headers: {
+        "content-type": ["application/json"],
+        "set-cookie": ["_xsrf=xsrf-rotated; Path=/; Secure"],
+      },
+    };
   }
   if (pathname === "/api/v4/search/hot_search") {
     return { status: 429, headers: { "Retry-After": ["45"] }, body: "" };
@@ -1182,6 +1181,13 @@ overrideRoute = (request) => {
   }
   if (pathname === "/api/v4/collections/456/items") {
     return { status: 404, headers: {}, body: "{}" };
+  }
+  if (pathname === "/api/v4/search_v3") {
+    return {
+      status: 403,
+      headers: {},
+      body: JSON.stringify({ error: { code: 40362, message: "系统监测到您的网络环境存在异常", redirect: "https://www.zhihu.com/account/unhuman?type=unhuman" } }),
+    };
   }
   return null;
 };
@@ -1203,12 +1209,47 @@ const groupedRecommend = await plugin.capabilities.timeline.page(
   context,
 );
 assert.equal(groupedRecommend.items.length, 3);
+// Verify Set-Cookie rotation synced into stored credential
+assert.equal(storedCredential.xsrf, "xsrf-rotated");
 
-const pinLikeFallback = await plugin.capabilities.post.mutate(
-  { key: pinPreview.key, action: "Favourite", parameters: {} },
+// Verify ChallengeRequired triggers on 40362 anti-bot and sessionChallenge.complete recovers
+await assert.rejects(
+  plugin.capabilities.search.posts({ query: "test", page: refresh }, context),
+  (err) => err.code === "ChallengeRequired" && err.challenge?.url === "https://www.zhihu.com/account/unhuman?type=unhuman",
+);
+overrideRoute = null;
+const recovered = await plugin.capabilities.sessionChallenge.complete(
+  {
+    challengeUrl: "https://www.zhihu.com/account/unhuman?type=unhuman",
+    userAgent: "Mozilla/5.0 ChallengeWebView",
+    cookies: {
+      cookies: [
+        { name: "z_c0", value: "z-c0-value", sourceUrl: "https://www.zhihu.com/api/v4/me" },
+        { name: "d_c0", value: "dummy", sourceUrl: "https://www.zhihu.com/api/v4/me" },
+        { name: "_xsrf", value: "xsrf-value", sourceUrl: "https://www.zhihu.com/api/v4/me" },
+        { name: "KLBRSID", value: "klbr-fresh", sourceUrl: "https://www.zhihu.com/api/v4/me" },
+      ],
+    },
+  },
   context,
 );
-assert.equal(pinLikeFallback.post.favouritesCount, 99);
+assert.equal(recovered.type, "completed");
+assert.equal(storedCredential.userAgent, "Mozilla/5.0 ChallengeWebView");
+assert.ok(storedCredential.cookies.some((c) => c.name === "KLBRSID" && c.value === "klbr-fresh"));
+
+overrideRoute = (request) => {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/api/v4/search/hot_search") {
+    return { status: 429, headers: { "Retry-After": ["45"] }, body: "" };
+  }
+  if (pathname === "/api/v4/notifications/v2/recent") {
+    return { status: 403, headers: {}, body: JSON.stringify({ error: { code: 101, message: "用户未登录" } }) };
+  }
+  if (pathname === "/api/v4/collections/456/items") {
+    return { status: 404, headers: {}, body: "{}" };
+  }
+  return null;
+};
 
 await assert.rejects(
   plugin.capabilities.search.discoverHashtags({ query: "", page: refresh }, context),

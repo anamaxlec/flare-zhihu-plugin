@@ -2,34 +2,31 @@
 (() => {
   // src/plugin.ts
   var ACCOUNT_CAPABILITIES_CAPABILITY = "flare.datasource.account-capabilities/v1";
+  var SESSION_CHALLENGE_CAPABILITY = "flare.datasource.session-challenge/v1";
   var TIMELINE_CAPABILITY = "flare.datasource.timeline/v1";
   var ARTICLE_CAPABILITY = "flare.datasource.article/v1";
   var POST_CAPABILITY = "flare.datasource.post/v1";
   var TAB_CATALOG_CAPABILITY = "flare.datasource.tab-catalog/v1";
   var NOTIFICATION_CAPABILITY = "flare.datasource.notification/v1";
   var SEARCH_CAPABILITY = "flare.datasource.search/v1";
-  var COMPOSE_CAPABILITY = "flare.datasource.compose/v1";
   var PROFILE_CAPABILITY = "flare.datasource.profile/v1";
-  var RELATION_CAPABILITY = "flare.datasource.relation/v1";
   var ACCOUNT_CAPABILITIES = {
     [ACCOUNT_CAPABILITIES_CAPABILITY]: ["negotiate"],
+    [SESSION_CHALLENGE_CAPABILITY]: ["complete"],
     [TIMELINE_CAPABILITY]: ["page"],
     [ARTICLE_CAPABILITY]: ["detail", "comments"],
-    [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage", "mutate"],
+    [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage"],
     [TAB_CATALOG_CAPABILITY]: ["page"],
-    [NOTIFICATION_CAPABILITY]: ["page"],
+    [NOTIFICATION_CAPABILITY]: ["page", "badge"],
     [SEARCH_CAPABILITY]: ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
-    [COMPOSE_CAPABILITY]: ["publish"],
     [PROFILE_CAPABILITY]: [
       "byId",
       "byHandle",
       "timeline",
       "following",
       "followers"
-    ],
-    [RELATION_CAPABILITY]: ["state", "mutate"]
+    ]
   };
-  var ZHIHU_HOST = "www.zhihu.com";
   var ZHIHU_ORIGIN = "https://www.zhihu.com";
   var ZSE93 = "101_3_3.0";
   var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -37,14 +34,32 @@
   var ANSWER_DETAIL_INCLUDE = "content,excerpt,voteup_count,comment_count,question.title,question.id,author.name,author.url_token,author.avatar_url,author.headline,created_time,updated_time";
   var ARTICLE_DETAIL_INCLUDE = "content,excerpt,voteup_count,comment_count,author.name,author.url_token,author.avatar_url,author.headline,created,updated,image_url";
   var QUESTION_DETAIL_INCLUDE = "detail,excerpt,author,answer_count,follower_count,visit_count,topics,created,created_time,updated_time";
+  var NOTIFICATION_BADGE_INCLUDE = "default_notifications_count,follow_notifications_count,vote_thank_notifications_count";
   var RECOMMEND_PATH = "/api/v3/feed/topstory/recommend";
   var PAGE_SIZE = 20;
   var MAX_PAGE_SIZE = 20;
   var PREVIEW_LENGTH = 144;
-  var COMPOSE_LENGTH = 1e3;
+  var SESSION_COOKIE_NAMES = /* @__PURE__ */ new Set(["z_c0", "d_c0", "_xsrf", "SESSIONID", "KLBRSID"]);
   var URL_TOKEN_CACHE = /* @__PURE__ */ new Map();
   var COMMENT_CONTEXT = /* @__PURE__ */ new Map();
   var CHILD_COMMENT_INFO = /* @__PURE__ */ new Map();
+  var RESOLVED_BARE_IDS = /* @__PURE__ */ new Map();
+  var DEFAULT_OPTIONS = {
+    hidePaidContent: false,
+    hideVideoItems: false,
+    showCommentPreviews: true,
+    defaultAnswerSort: "default",
+    defaultCommentSort: "score",
+    blockedKeywords: []
+  };
+  function rememberResolvedBareId(id, ref) {
+    if (!id) return;
+    if (RESOLVED_BARE_IDS.size >= 200) {
+      const oldest = RESOLVED_BARE_IDS.keys().next().value;
+      if (oldest !== void 0) RESOLVED_BARE_IDS.delete(oldest);
+    }
+    RESOLVED_BARE_IDS.set(id, ref);
+  }
   function rememberCommentContext(commentId, ref) {
     if (!commentId || ref.id === "0") return;
     if (COMMENT_CONTEXT.size >= 500) {
@@ -62,23 +77,6 @@
     CHILD_COMMENT_INFO.set(commentId, { isChild, childCount });
   }
   defineFlareSocialPlugin({
-    detector: {
-      detect(request) {
-        if (request.origin.toLowerCase() !== ZHIHU_ORIGIN) {
-          return { match: "none", canonicalOrigin: request.origin };
-        }
-        return {
-          match: "exact",
-          canonicalOrigin: request.origin,
-          software: "Zhihu",
-          instance: {
-            domain: ZHIHU_HOST,
-            title: "\u77E5\u4E4E",
-            description: "Zhihu hot list, recommendations and answers"
-          }
-        };
-      }
-    },
     login: {
       browser: {
         async begin(_request, context) {
@@ -87,11 +85,13 @@
         async check(request, context) {
           const path = "/api/v4/me";
           const probeUrl = context.origin + path;
-          const cookies = request.cookies.cookies.filter((cookie) => cookie.sourceUrl === probeUrl).map(({ name: name2, value }) => ({ name: name2, value }));
+          const cookies = request.cookies.cookies.filter((cookie) => cookie.sourceUrl === probeUrl && cookie.value).map(({ name: name2, value }) => ({ name: name2, value }));
+          const userAgent = sanitizeUserAgent(request.userAgent);
           const auth = {
             cookies,
             dc0: cookieValue(cookies, "d_c0"),
-            xsrf: cookieValue(cookies, "_xsrf")
+            xsrf: cookieValue(cookies, "_xsrf"),
+            ...userAgent ? { userAgent } : {}
           };
           if (!hasCookie(cookies, "z_c0") || !auth.dc0) {
             return { type: "pending" };
@@ -99,7 +99,7 @@
           const response = await hostRequest({
             url: probeUrl,
             cookies,
-            headers: signedHeaders(path, auth, false)
+            headers: await signedHeaders(path, auth)
           });
           if (response.status === 401 || response.status === 403) {
             return { type: "pending" };
@@ -115,13 +115,20 @@
           if (!userId) return { type: "pending" };
           const name = text(root.name).trim();
           const urlToken = text(root.url_token).trim();
+          const mergedCookies = mergeCookieUpdates(cookies, parseSetCookieHeaders(response.headers));
+          const finalAuth = {
+            cookies: mergedCookies,
+            dc0: cookieValue(mergedCookies, "d_c0") || auth.dc0,
+            xsrf: cookieValue(mergedCookies, "_xsrf") || auth.xsrf,
+            ...userAgent ? { userAgent } : {}
+          };
           return {
             type: "success",
             value: {
               accountId: userId,
               origin: context.origin,
               credential: {
-                ...auth,
+                ...finalAuth,
                 userId,
                 urlToken,
                 userName: name,
@@ -146,6 +153,9 @@
           await readAuth();
           return { capabilities: ACCOUNT_CAPABILITIES };
         }
+      },
+      sessionChallenge: {
+        complete: completeSessionChallenge
       },
       timeline: {
         async page(request, context) {
@@ -174,6 +184,9 @@
       notification: {
         async page(request, context) {
           return loadNotifications(request.page, context);
+        },
+        async badge(_request, context) {
+          return loadNotificationBadge(context);
         }
       },
       search: {
@@ -211,9 +224,6 @@
           return { items: [...words].map((name) => ({ name })), endReached: true };
         }
       },
-      compose: {
-        publish: publishContent
-      },
       post: {
         async detail(request, context) {
           const commentsRef = parseCommentsKey(request.key.id);
@@ -234,16 +244,21 @@
           }
           const ref = parseArticleKey(request.key.id);
           if (ref && ref.kind !== "question") return { post: await loadContentPost(ref, context) };
+          if (/^\d+$/.test(request.key.id)) {
+            return { post: await loadBareDeepLinkPost(request.key.id, context) };
+          }
           return { post: await loadQuestionPost(request.key.id, context) };
         },
         async contextTabs(request) {
-          if (contentCommentsRef(request.key.id)) {
+          const options = await readOptions();
+          const directRef = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+          if (directRef) {
             return {
               tabs: [{
                 id: "comments",
                 title: { key: "contextTab.comments", fallback: "Comments" },
                 filter: {
-                  defaultOptionId: "score",
+                  defaultOptionId: options.defaultCommentSort,
                   options: [
                     { id: "score", title: { key: "contextFilter.score", fallback: "Default" } },
                     { id: "ts", title: { key: "contextFilter.ts", fallback: "Newest" } }
@@ -279,7 +294,7 @@
                 id: "answers",
                 title: { key: "contextTab.answers", fallback: "Answers" },
                 filter: {
-                  defaultOptionId: "default",
+                  defaultOptionId: options.defaultAnswerSort,
                   options: [
                     { id: "default", title: { key: "contextFilter.default", fallback: "Default" } },
                     { id: "updated", title: { key: "contextFilter.updated", fallback: "Newest" } }
@@ -291,10 +306,11 @@
           return { tabs: [] };
         },
         async contextPage(request, context) {
-          const commentsRef = contentCommentsRef(request.key.id);
+          const options = await readOptions();
+          const commentsRef = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
           if (commentsRef) {
-            const orderBy = request.filterId === "ts" ? "ts" : "score";
-            return loadRootComments(commentsRef, request.page, context, orderBy);
+            const orderBy = request.filterId === "ts" ? "ts" : request.filterId === "score" ? "score" : options.defaultCommentSort;
+            return loadRootComments(commentsRef, request.page, context, orderBy, false, options);
           }
           const commentId = parseCommentKey(request.key.id);
           if (commentId) {
@@ -302,42 +318,22 @@
             return loadChildComments(commentId, orderBy, request.page, context);
           }
           if (/^(?:question:)?\d+$/.test(request.key.id)) {
-            const order = request.filterId === "updated" ? "updated" : "default";
+            const order = request.filterId === "updated" ? "updated" : request.filterId === "default" ? "default" : options.defaultAnswerSort;
             return loadQuestionAnswers(request.key.id, request.page, context, false, order);
           }
           return { items: [], endReached: true };
         },
         async context(request, context) {
-          const ref = contentCommentsRef(request.key.id);
-          if (ref) return loadRootComments(ref, request.page, context);
+          const options = await readOptions();
+          const ref = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+          if (ref) return loadRootComments(ref, request.page, context, options.defaultCommentSort, false, options);
           const commentId = parseCommentKey(request.key.id);
           if (commentId) {
             const info = CHILD_COMMENT_INFO.get(commentId);
             if (info?.isChild || info?.childCount === 0) return { items: [], endReached: true };
             return loadChildComments(commentId, "ts", request.page, context);
           }
-          return loadQuestionAnswers(request.key.id, request.page, context, true);
-        },
-        async mutate(request, context) {
-          const commentsRef = parseCommentsKey(request.key.id);
-          const ref = parseArticleKey(request.key.id) ?? commentsRef;
-          if (!ref || ref.kind === "question" || request.action !== "Favourite" && request.action !== "Unfavourite") {
-            fail("Unsupported", "error.postActionUnsupported", "\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9\u4E0D\u652F\u6301\u6B64\u64CD\u4F5C");
-          }
-          const result = await mutateVote(ref, request.action === "Favourite", context, !commentsRef);
-          if (result.type !== "updatedPost") return result;
-          if (commentsRef) {
-            return {
-              type: "updatedPost",
-              post: {
-                ...result.post,
-                key: request.key,
-                media: void 0,
-                target: { type: "article", key: { id: commentsRef.kind + ":" + commentsRef.id, host: accountHost(context) } }
-              }
-            };
-          }
-          return { type: "updatedPost", post: { ...result.post, key: request.key } };
+          return loadQuestionAnswers(request.key.id, request.page, context, true, options.defaultAnswerSort);
         }
       },
       article: {
@@ -350,10 +346,11 @@
           return mapArticleDetail(ref, root, request.key, context);
         },
         async comments(request, context) {
+          const options = await readOptions();
           const ref = parseArticleKey(request.key.id);
           if (!ref) fail("NotFound", "error.contentInvalidId", "\u65E0\u6CD5\u8BC6\u522B\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9");
           if (ref.kind === "question") {
-            const result = await loadQuestionAnswers(ref.id, request.page, context, false);
+            const result = await loadQuestionAnswers(ref.id, request.page, context, false, options.defaultAnswerSort);
             if (request.page.direction === "refresh" && request.page.limit > 1 && result.items?.length) {
               const chinese = context.locale.toLowerCase().startsWith("zh");
               result.items.unshift({
@@ -372,7 +369,7 @@
           if (request.page.direction === "newer") {
             fail("Unsupported", "error.commentsNewerUnsupported", "\u77E5\u4E4E\u8BC4\u8BBA\u4E0D\u652F\u6301\u66F4\u65B0\u65B9\u5411\u7684\u5206\u9875");
           }
-          return loadRootComments(ref, request.page, context, "score", true);
+          return loadRootComments(ref, request.page, context, options.defaultCommentSort, true, options);
         }
       },
       profile: {
@@ -415,25 +412,6 @@
         async followers(request, context) {
           return loadPeople(request.key.id, "followers", request.page, context);
         }
-      },
-      relation: {
-        async state(request, context) {
-          const member = await fetchMember(request.key.id, context);
-          return relationOf(member, request.key);
-        },
-        async mutate(request, context) {
-          if (request.action !== "Follow" && request.action !== "Unfollow") {
-            fail("Unsupported", "error.relationUnsupported", "\u77E5\u4E4E\u53EA\u652F\u6301\u5173\u6CE8\u548C\u53D6\u6D88\u5173\u6CE8");
-          }
-          const path = "/api/v4/members/" + encodeURIComponent(request.key.id) + "/followers";
-          const body = request.action === "Follow" ? {} : { _method: "DELETE" };
-          await apiPost(path, body, context);
-          const member = await fetchMember(request.key.id, context);
-          return {
-            type: "updatedRelation",
-            relation: relationOf(member, request.key)
-          };
-        }
       }
     }
   });
@@ -464,95 +442,146 @@
       mediaClickPolicy: "openMedia"
     };
   }
-  async function mutateVote(ref, active, context, full) {
-    const post = await loadContentPost(ref, context, full);
-    if (post.actions?.[0]?.active === active) return { type: "updatedPost", post };
-    const endpoint = contentEndpoint(ref) + "/voters";
-    const response = ref.kind === "pin" ? await apiRequest(active ? "POST" : "DELETE", endpoint + "/up", void 0, context, false) : await apiPost(endpoint, ref.kind === "answer" ? { type: active ? "up" : "neutral" } : { voting: active ? 1 : 0 }, context);
-    const count = numberOrUndefined(
-      response?.liked_count ?? response?.like_count ?? response?.reaction_count ?? response?.voteup_count
-    ) ?? post.favouritesCount;
-    const confirmed = typeof response?.is_liked === "boolean" ? response.is_liked : active;
-    const actions = voteActions(confirmed, count) ?? [];
-    const reply = post.actions?.find(({ action }) => action === "Reply");
-    if (reply) actions.push(reply);
-    return {
-      type: "updatedPost",
-      post: { ...post, favouritesCount: count, actions }
+  function readOnlyVoteActions(count) {
+    if (count === void 0) return void 0;
+    return [{ action: "Favourite", enabled: false, count }];
+  }
+  function resolvedContentRef(id) {
+    if (!/^\d+$/.test(id)) return void 0;
+    const cached = RESOLVED_BARE_IDS.get(id);
+    return cached && cached.kind !== "question" ? cached : void 0;
+  }
+  async function loadBareDeepLinkPost(id, context) {
+    const cached = RESOLVED_BARE_IDS.get(id);
+    if (cached) {
+      const post = cached.kind === "question" ? await loadQuestionPost(id, context) : await loadContentPost(cached, context);
+      return { ...post, key: { ...post.key, id } };
+    }
+    const question = await apiRequest(
+      "GET",
+      "/api/v4/questions/" + id + "?include=" + QUESTION_DETAIL_INCLUDE,
+      context,
+      true
+    );
+    if (question) {
+      rememberResolvedBareId(id, { kind: "question", id });
+      const post = mapQuestionPreview({ ...question, id }, context, void 0, void 0, true);
+      if (!post) fail("InvalidResponse", "error.questionIncomplete", "\u77E5\u4E4E\u95EE\u9898\u8D44\u6599\u4E0D\u5B8C\u6574");
+      return { ...post, key: { ...post.key, id } };
+    }
+    for (const kind of ["answer", "pin"]) {
+      const include = kind === "pin" ? "topics" : ANSWER_DETAIL_INCLUDE;
+      const root = await apiRequest("GET", contentEndpoint({ kind, id }) + "?include=" + include, context, true);
+      if (root && root.is_deleted !== true) {
+        rememberResolvedBareId(id, { kind, id });
+        const post = await loadContentPost({ kind, id }, context);
+        return { ...post, key: { ...post.key, id } };
+      }
+    }
+    fail("NotFound", "error.contentNotFound", "\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
+  }
+  async function loadNotificationBadge(context) {
+    const root = await apiGet("/api/v4/me?include=" + NOTIFICATION_BADGE_INCLUDE, context);
+    const total = (numberOrUndefined(root.default_notifications_count) ?? 0) + (numberOrUndefined(root.follow_notifications_count) ?? 0) + (numberOrUndefined(root.vote_thank_notifications_count) ?? 0);
+    return { value: total };
+  }
+  async function completeSessionChallenge(request, context) {
+    const path = "/api/v4/me";
+    const probeUrl = context.origin + path;
+    const stored = await readCredentialSnapshot();
+    const baseObj = asObject(stored.value) ?? {};
+    const existingCookies = parseStoredCookies(baseObj.cookies);
+    const incomingCookies = request.cookies.cookies.filter((cookie) => (cookie.sourceUrl === probeUrl || cookie.sourceUrl.startsWith(context.origin + "/")) && cookie.value).map(({ name, value }) => ({ name, value }));
+    const mergedCookies = mergeCookieUpdates(existingCookies, incomingCookies);
+    const userAgent = sanitizeUserAgent(request.userAgent) ?? sanitizeUserAgent(text(baseObj.userAgent));
+    const dc0 = cookieValue(mergedCookies, "d_c0") || text(baseObj.dc0);
+    const xsrf = cookieValue(mergedCookies, "_xsrf") || cookieValue(mergedCookies, "xsrf") || text(baseObj.xsrf);
+    if (!hasCookie(mergedCookies, "z_c0") || !dc0) {
+      return { type: "pending" };
+    }
+    const auth = {
+      cookies: mergedCookies,
+      dc0,
+      xsrf,
+      ...userAgent ? { userAgent } : {}
     };
-  }
-  function voteActions(active, count) {
-    if (active === void 0 && count === void 0) return void 0;
-    return [{ action: active ? "Unfavourite" : "Favourite", active, count }];
-  }
-  function contentActions(target, active, count) {
-    const actions = voteActions(active, count) ?? [];
-    if (target.can_comment !== false && target.admin_closed_comment !== true && target.comment_permission !== "none" && target.comment_permission !== "closed") {
-      actions.push({ action: "Reply" });
+    const response = await hostRequest({
+      url: probeUrl,
+      cookies: mergedCookies,
+      headers: await signedHeaders(path, auth)
+    });
+    if (response.status === 401) {
+      fail("AuthenticationRequired", "error.loginExpired", "\u77E5\u4E4E\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
-    return actions;
-  }
-  async function publishContent(request, context) {
-    const body = request.text.trim();
-    if (!body || body.length > COMPOSE_LENGTH) {
-      fail("Validation", "error.composeLength", "\u77E5\u4E4E\u5185\u5BB9\u9700\u8981 1 \u81F3 {max} \u4E2A\u5B57\u7B26", { max: COMPOSE_LENGTH });
-    }
-    if (request.assets.length || request.poll || request.sensitive || request.spoilerText || request.visibility !== "public" || request.languages.length) {
-      fail("Unsupported", "error.composeTextOnly", "\u77E5\u4E4E\u63D2\u4EF6\u76EE\u524D\u652F\u6301\u516C\u5F00\u53D1\u5E03\u7EAF\u6587\u5B57");
-    }
-    const html = body.split(/\r?\n/).map((line) => "<p>" + escapeHtml(line) + "</p>").join("");
-    if (request.replyTo) {
-      const commentReplyId = parseCommentKey(request.replyTo.id);
-      const ref = parseArticleKey(request.replyTo.id) ?? parseCommentsKey(request.replyTo.id) ?? (commentReplyId ? COMMENT_CONTEXT.get(commentReplyId) : void 0);
-      if (!ref || ref.kind === "question" || request.replyTo.host !== accountHost(context)) {
-        fail("Unsupported", "error.composeReplyUnsupported", "\u53EA\u652F\u6301\u8BC4\u8BBA\u77E5\u4E4E\u56DE\u7B54\u3001\u6587\u7AE0\u548C\u60F3\u6CD5");
+    if (response.status === 403) {
+      const error = asObject(parseJsonObject(response.body)?.error);
+      const errorCode = text(error?.code).trim();
+      const message = text(error?.message).trim();
+      if (errorCode === "101" || /未经过验证|登录/.test(message)) {
+        fail("AuthenticationRequired", "error.loginExpired", "\u77E5\u4E4E\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
       }
-      const endpoint = "/api/v4/comment_v5/" + ref.kind + "s/" + ref.id + "/comment";
-      const response2 = await apiPost(
-        endpoint,
-        commentReplyId ? { content: html, reply_comment_id: commentReplyId } : { content: html },
-        context
-      );
-      const post = mapComment(response2, ref, context, false, Boolean(commentReplyId));
-      if (!post) fail("InvalidResponse", "error.commentNotReturned", "\u77E5\u4E4E\u6CA1\u6709\u8FD4\u56DE\u5DF2\u53D1\u9001\u7684\u8BC4\u8BBA");
-      return { post: { ...post, replyTo: request.replyTo } };
+      return { type: "pending" };
     }
-    const auth = await readAuth();
-    if (!auth.xsrf) fail("AuthenticationRequired", "error.publishLoginRequired", "\u53D1\u5E03\u60F3\u6CD5\u9700\u8981\u91CD\u65B0\u767B\u5F55\u77E5\u4E4E");
-    const response = await apiPost("/api/v4/content/publish", {
-      action: "pin",
-      data: {
-        publish: { traceId: String(Date.now()) + "," + await flare.crypto.uuid() },
-        commentsPermission: { comment_permission: "all" },
-        extra_info: { view_permission: "all", publisher: "pc" },
-        draft: { disabled: 1 },
-        hybrid: { html, textLength: body.replace(/\s+/g, " ").length }
-      }
-    }, context);
-    if (response.message !== "success") {
-      failRemoteMessage("Remote", text(response.toast_message), "error.publishUnconfirmed", "\u77E5\u4E4E\u672A\u786E\u8BA4\u53D1\u5E03\u60F3\u6CD5");
+    if (response.status < 200 || response.status >= 300) {
+      return { type: "pending" };
     }
-    const rawResult = asObject(response.data)?.result;
-    const result = asObject(rawResult) ?? parseJsonObject(text(rawResult));
-    const id = numericId(asObject(result?.publish)?.id ?? result?.id);
-    if (!id) fail("InvalidResponse", "error.publishMissingId", "\u77E5\u4E4E\u5DF2\u786E\u8BA4\u53D1\u5E03\uFF0C\u4F46\u672A\u8FD4\u56DE\u6709\u6548\u7684\u60F3\u6CD5 ID\uFF0C\u8BF7\u5148\u5237\u65B0\u67E5\u770B");
-    return {
-      post: {
-        key: { id: "pin:" + id, host: accountHost(context) },
-        createdAt: nowIso(),
-        content: { format: "html", value: html },
-        sourceLanguages: zhihuSourceLanguages(body),
-        detailType: "post",
-        url: ZHIHU_ORIGIN + "/pin/" + id
+    const root = parseJsonObject(response.body);
+    if (!root || asObject(root.error)) {
+      const error = asObject(root?.error);
+      if (text(error?.code).trim() === "101") {
+        fail("AuthenticationRequired", "error.loginExpired", "\u77E5\u4E4E\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
       }
+      return { type: "pending" };
+    }
+    if (root.user_type === "guest" || !text(root.id).trim()) {
+      fail("AuthenticationRequired", "error.loginExpired", "\u77E5\u4E4E\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
+    }
+    const finalCookies = mergeCookieUpdates(mergedCookies, parseSetCookieHeaders(response.headers));
+    const nextCredential = {
+      ...baseObj,
+      cookies: finalCookies,
+      dc0: cookieValue(finalCookies, "d_c0") || dc0,
+      xsrf: cookieValue(finalCookies, "_xsrf") || xsrf,
+      ...userAgent ? { userAgent } : {}
     };
+    await replaceCredentialOptimistic(nextCredential, stored.revision);
+    return { type: "completed" };
   }
-  function articleVoteState(target) {
-    const relation = asObject(asObject(target.reaction)?.relation);
-    const value = relation?.vote ?? asObject(target.relationship)?.voting ?? target.voting;
-    if (value === "up" || value === 1) return true;
-    if (value === "neutral" || value === "down" || value === 0 || value === -1) return false;
-    return void 0;
+  async function readOptions() {
+    if (typeof flare?.storage?.open !== "function") return DEFAULT_OPTIONS;
+    try {
+      const snapshot = await flare.storage.open("options").read();
+      const values = asObject(snapshot?.values) ?? {};
+      const rawKeywords = text(values.blockedKeywords);
+      const blockedKeywords = rawKeywords.split(/[\r\n,，]+/).map((item) => item.trim().toLowerCase()).filter(Boolean).slice(0, 64);
+      return {
+        hidePaidContent: typeof values.hidePaidContent === "boolean" ? values.hidePaidContent : DEFAULT_OPTIONS.hidePaidContent,
+        hideVideoItems: typeof values.hideVideoItems === "boolean" ? values.hideVideoItems : DEFAULT_OPTIONS.hideVideoItems,
+        showCommentPreviews: typeof values.showCommentPreviews === "boolean" ? values.showCommentPreviews : DEFAULT_OPTIONS.showCommentPreviews,
+        defaultAnswerSort: values.defaultAnswerSort === "updated" ? "updated" : "default",
+        defaultCommentSort: values.defaultCommentSort === "ts" ? "ts" : "score",
+        blockedKeywords
+      };
+    } catch {
+      return DEFAULT_OPTIONS;
+    }
+  }
+  function isPaidTarget(entry, target) {
+    for (const obj of [entry, target]) {
+      if (!obj) continue;
+      const type = text(obj.type).toLowerCase();
+      if (type === "market_card" || type === "paid_column" || type === "edu_card") return true;
+      if (obj.is_paid === true || obj.paid_info != null || obj.payment_info != null) return true;
+      if (asObject(obj.reaction)?.is_paid === true) return true;
+      const label = text(asObject(obj.label_info)?.text) || text(asObject(obj.tag_area)?.text);
+      if (/盐选|付费/.test(label)) return true;
+    }
+    return false;
+  }
+  function isKeywordBlocked(post, keywords) {
+    if (!keywords.length) return false;
+    const haystack = stripTags(post.content.value).toLowerCase();
+    return keywords.some((keyword) => haystack.includes(keyword));
   }
   function answerQuestionId(answer) {
     const question = asObject(answer.question);
@@ -663,17 +692,18 @@
     }
     return pageFromNextUrl(response, endpoint, path, items);
   }
-  async function loadRootComments(ref, page, context, orderBy = "score", includeSortBanner = false) {
+  async function loadRootComments(ref, page, context, orderBy = "score", includeSortBanner = false, options) {
     if (page.direction === "newer") {
       fail("Unsupported", "error.commentsNewerUnsupported", "\u77E5\u4E4E\u8BC4\u8BBA\u4E0D\u652F\u6301\u66F4\u65B0\u65B9\u5411\u7684\u5206\u9875");
     }
+    const resolvedOptions = options ?? await readOptions();
     const endpoint = "/api/v4/comment_v5/" + ref.kind + "s/" + ref.id + "/root_comment";
     const path = pagedPath(endpoint, "?order_by=" + orderBy + "&limit=" + clampLimit(page.limit), page);
     const root = await apiGet(path, context);
     const comments = asArray(root.data).map(asObject).filter((comment) => comment !== void 0);
-    const missingPreviews = comments.filter(
+    const missingPreviews = resolvedOptions.showCommentPreviews ? comments.filter(
       (comment) => !asArray(comment.child_comments).length && (numberOrUndefined(comment.child_comment_count) ?? 0) > 0 && text(comment.id).trim()
-    ).slice(0, 4);
+    ).slice(0, 4) : [];
     const previews = new Map(await Promise.all(missingPreviews.map(async (comment) => {
       const id = text(comment.id).trim();
       const response = await apiGet(childCommentEndpoint(id) + "?order_by=ts&limit=2", context, true).catch(() => void 0);
@@ -682,8 +712,8 @@
     const items = comments.flatMap((comment) => {
       const post = mapComment(comment, ref, context);
       if (!post) return [];
-      const children = previews.get(text(comment.id).trim()) ?? asArray(comment.child_comments);
-      return [commentItem(post, children, context)];
+      const children = resolvedOptions.showCommentPreviews ? previews.get(text(comment.id).trim()) ?? asArray(comment.child_comments) : [];
+      return [resolvedOptions.showCommentPreviews ? commentItem(post, children, context) : { type: "post", post }];
     });
     if (includeSortBanner && page.direction === "refresh" && page.limit > 1 && items.length > 0) {
       const chinese = context.locale.toLowerCase().startsWith("zh");
@@ -762,13 +792,16 @@
   }
   async function loadCollection(id, page, context) {
     if (page.direction === "newer") fail("Unsupported", "error.collectionNewerUnsupported", "\u77E5\u4E4E\u6536\u85CF\u5939\u4E0D\u652F\u6301\u66F4\u65B0\u65B9\u5411\u7684\u5206\u9875");
+    const options = await readOptions();
     const endpoint = "/api/v4/collections/" + id + "/items";
     const path = pagedPath(endpoint, "?limit=" + clampLimit(page.limit) + "&offset=0", page);
     const root = await apiGet(path, context);
     const items = [];
     for (const value of asArray(root.data)) {
-      const post = mapFeedTarget(asObject(asObject(value)?.content), context);
-      if (post) items.push({ type: "post", post });
+      const target = asObject(asObject(value)?.content);
+      if (options.hidePaidContent && isPaidTarget(asObject(value), target)) continue;
+      const post = mapFeedTarget(target, context, void 0, options);
+      if (post && !isKeywordBlocked(post, options.blockedKeywords)) items.push({ type: "post", post });
     }
     return pageFromNextUrl(root, endpoint, path, items);
   }
@@ -866,13 +899,14 @@
     return { items, olderCursor, endReached: olderCursor === void 0 };
   }
   async function loadRecommend(page, context) {
+    const options = await readOptions();
     const limit = clampLimit(page.limit);
     const path = page.direction === "older" ? recommendPagePath(page.cursor ?? "", limit) : RECOMMEND_PATH + "?limit=" + String(limit);
     if (!path) {
       fail("Validation", "error.recommendCursorInvalid", "\u63A8\u8350\u6D41\u5206\u9875\u6E38\u6807\u65E0\u6548");
     }
     const root = await apiGet(path, context);
-    const items = mapFeedItems(asArray(root.data), context).slice(0, 200);
+    const items = mapFeedItems(asArray(root.data), context, options).slice(0, 200);
     const paging = asObject(root.paging);
     const next = text(paging?.next).trim();
     const nextPath = recommendPagePath(next, limit);
@@ -928,6 +962,7 @@
     return RECOMMEND_PATH + "?limit=" + String(limit) + "&cursor=" + encodeURIComponent(cursor);
   }
   async function loadHot(page, context) {
+    const options = await readOptions();
     let index = parseOffset(page);
     const root = await apiGet(
       "/api/v3/feed/topstory/hot-lists/total?limit=50",
@@ -938,7 +973,7 @@
     const data = asArray(root.data);
     for (; index < data.length && items.length < limit; index += 1) {
       const item = mapHotItem(data[index], index + 1, context);
-      if (item) items.push({ type: "post", post: item });
+      if (item && !isKeywordBlocked(item, options.blockedKeywords)) items.push({ type: "post", post: item });
     }
     return {
       items,
@@ -947,12 +982,13 @@
     };
   }
   async function loadFollowing(page, context) {
+    const options = await readOptions();
     const limit = clampLimit(page.limit);
     const offset = page.direction === "older" ? parseCursorOffset(page.cursor) : 0;
     let path = "/api/v3/moments?limit=" + String(limit);
     if (offset > 0) path += "&offset=" + String(offset);
     const root = await apiGet(path, context);
-    const items = mapMomentItems(asArray(root.data), context).slice(0, 200);
+    const items = mapMomentItems(asArray(root.data), context, options).slice(0, 200);
     const paging = asObject(root.paging);
     const next = nextOffsetFromUrl(paging?.next);
     const endReached = boolOr(paging?.is_end, next === void 0);
@@ -992,7 +1028,7 @@
       endReached
     };
   }
-  function mapFeedItems(data, context) {
+  function mapFeedItems(data, context, options = DEFAULT_OPTIONS) {
     const items = [];
     for (const value of data) {
       const entry = asObject(value);
@@ -1000,17 +1036,19 @@
       const type = text(entry.type);
       if (type === "feed_advert" || type === "feed_ad") continue;
       if (type === "feed_group") {
-        items.push(...mapFeedItems(asArray(entry.list), context));
+        items.push(...mapFeedItems(asArray(entry.list), context, options));
         continue;
       }
+      const target = asObject(entry.target);
+      if (options.hidePaidContent && isPaidTarget(entry, target)) continue;
       const children = asArray(entry.children);
       const thumbnail = text(asObject(children[0])?.thumbnail);
-      const post = mapFeedTarget(asObject(entry.target), context, thumbnail);
-      if (post) items.push({ type: "post", post });
+      const post = mapFeedTarget(target, context, thumbnail, options);
+      if (post && !isKeywordBlocked(post, options.blockedKeywords)) items.push({ type: "post", post });
     }
     return items;
   }
-  function mapFeedTarget(target, context, thumbnail) {
+  function mapFeedTarget(target, context, thumbnail, options = DEFAULT_OPTIONS) {
     if (!target) return void 0;
     const type = text(target.type);
     if (type === "answer") {
@@ -1021,6 +1059,7 @@
     }
     if (type === "pin") return mapPinPreview(target, context);
     if (type === "zvideo" || type === "video") {
+      if (options.hideVideoItems) return void 0;
       return mapVideoPreview(target, context);
     }
     if (type === "question") return mapQuestionPreview(target, context);
@@ -1051,7 +1090,7 @@
       mediaClickPolicy: "openTarget",
       url: questionId ? "https://www.zhihu.com/question/" + encodeURIComponent(questionId) + "/answer/" + encodeURIComponent(id) : "https://www.zhihu.com/answer/" + encodeURIComponent(id),
       favouritesCount: voteCount,
-      actions: contentActions(target, articleVoteState(target), voteCount),
+      actions: readOnlyVoteActions(voteCount),
       repliesCount: numberOrUndefined(target.comment_count)
     };
   }
@@ -1080,7 +1119,7 @@
       mediaClickPolicy: "openTarget",
       url: "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(id),
       favouritesCount: voteCount,
-      actions: contentActions(target, articleVoteState(target), voteCount),
+      actions: readOnlyVoteActions(voteCount),
       repliesCount: numberOrUndefined(target.comment_count)
     };
   }
@@ -1092,8 +1131,6 @@
     const title = pinTitle(target) || (excerpt ? "" : pinLabel(context));
     const keyId = "pin:" + id;
     const voteCount = numberOrUndefined(target.like_count ?? target.reaction_count);
-    const virtuals = asObject(target.virtuals);
-    const liked = virtuals?.is_liked ?? virtuals?.isLiked ?? target.is_liked;
     return {
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
@@ -1106,7 +1143,7 @@
       mediaClickPolicy: "openTarget",
       url: ZHIHU_ORIGIN + "/pin/" + id,
       favouritesCount: voteCount,
-      actions: contentActions(target, typeof liked === "boolean" ? liked : void 0, voteCount),
+      actions: readOnlyVoteActions(voteCount),
       repliesCount: numberOrUndefined(target.comment_count)
     };
   }
@@ -1202,7 +1239,7 @@
     post.media = imageMedia(thumbnail, post.key.id + "-cover");
     return post;
   }
-  function mapMomentItems(data, context) {
+  function mapMomentItems(data, context, options = DEFAULT_OPTIONS) {
     const items = [];
     for (const value of data) {
       const entry = asObject(value);
@@ -1210,15 +1247,18 @@
       const type = text(entry.type);
       if (type === "feed_advert" || type === "feed_ad") continue;
       if (type === "feed_group") {
-        items.push(...mapMomentItems(asArray(entry.list), context));
+        items.push(...mapMomentItems(asArray(entry.list), context, options));
         continue;
       }
-      const item = mapMoment(entry, context);
-      if (item) items.push(item);
+      if (options.hidePaidContent && isPaidTarget(entry, asObject(entry.target))) continue;
+      const item = mapMoment(entry, context, options);
+      if (item && (item.type !== "post" || !isKeywordBlocked(item.post, options.blockedKeywords))) {
+        items.push(item);
+      }
     }
     return items;
   }
-  function mapMoment(entry, context) {
+  function mapMoment(entry, context, options = DEFAULT_OPTIONS) {
     const target = asObject(entry.target);
     if (!target) return void 0;
     const targetType = text(target.type);
@@ -1236,6 +1276,7 @@
     } else if (targetType === "question") {
       post = mapQuestionPreview(target, context);
     } else if (targetType === "zvideo" || targetType === "video") {
+      if (options.hideVideoItems) return void 0;
       post = mapVideoPreview(target, context);
     }
     if (!post) return void 0;
@@ -1487,13 +1528,6 @@
       url: "https://www.zhihu.com/people/" + encodeURIComponent(handle)
     };
   }
-  function relationOf(member, key) {
-    return {
-      profileKey: key,
-      following: boolOr(member.is_following, false),
-      followedBy: boolOr(member.is_followed, false)
-    };
-  }
   async function fetchMember(id, context) {
     const member = await apiGet(
       "/api/v4/members/" + encodeURIComponent(id) + "?include=" + MEMBER_INCLUDE,
@@ -1524,24 +1558,19 @@
     }
   }
   async function apiGet(path, context, allowNotFound = false) {
-    const result = await apiRequest("GET", path, void 0, context, allowNotFound);
+    const result = await apiRequest("GET", path, context, allowNotFound);
     if (!result) fail("NotFound", "error.notFound", "\u77E5\u4E4E\u5185\u5BB9\u4E0D\u5B58\u5728");
     return result;
   }
-  async function apiPost(path, body, context) {
-    const result = await apiRequest("POST", path, body, context, false);
-    if (!result) fail("Remote", "error.emptyResult", "\u77E5\u4E4E\u6CA1\u6709\u8FD4\u56DE\u7ED3\u679C");
-    return result;
-  }
-  async function apiRequest(method, path, body, context, allowNotFound) {
+  async function apiRequest(method, path, context, allowNotFound) {
     const auth = await readAuth();
     const response = await hostRequest({
       method,
       url: context.origin + path,
       cookies: auth.cookies,
-      headers: signedHeaders(path, auth, method === "POST"),
-      body: body === void 0 ? void 0 : { type: "json", value: body }
+      headers: await signedHeaders(path, auth)
     });
+    await syncResponseCookies(response.headers, context);
     if (response.status === 401) {
       fail("AuthenticationRequired", "error.loginExpired", "\u77E5\u4E4E\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
@@ -1568,13 +1597,20 @@
       if (errorCode === "101" || /未经过验证|登录/.test(message)) {
         fail("AuthenticationRequired", "error.loginExpired", "\u77E5\u4E4E\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
       }
+      if (context.scope === "account") {
+        const challengeUrl = approvedChallengeUrl(text(error2?.redirect), context.origin);
+        throw flare.error({
+          code: "ChallengeRequired",
+          message: { key: "error.challengeRequired", fallback: "\u77E5\u4E4E\u8981\u6C42\u5B8C\u6210\u5B89\u5168\u9A8C\u8BC1\u540E\u624D\u80FD\u7EE7\u7EED\u9605\u8BFB" },
+          challenge: { url: challengeUrl }
+        });
+      }
       failRemoteMessage("Remote", "", "error.blocked", "\u77E5\u4E4E\u98CE\u63A7\u62E6\u622A\u4E86\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u6216\u91CD\u65B0\u767B\u5F55", errorCode || void 0);
     }
     if (response.status < 200 || response.status >= 300) {
       fail("Remote", "error.httpStatus", "\u77E5\u4E4E\u63A5\u53E3\u8FD4\u56DE\u9519\u8BEF\uFF08{status}\uFF09", { status: response.status });
     }
     if (response.status === 204 || !response.body.trim()) {
-      if (method !== "GET") return {};
       fail("InvalidResponse", "error.emptyBody", "\u77E5\u4E4E\u6CA1\u6709\u8FD4\u56DE\u5185\u5BB9");
     }
     const root = parseJsonObject(response.body);
@@ -1586,9 +1622,101 @@
       if (errorCode === "101" || /未经过验证|登录/.test(message)) {
         fail("AuthenticationRequired", "error.loginExpired", "\u77E5\u4E4E\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
       }
+      if (context.scope === "account" && (errorCode === "40362" || errorCode === "40352" || /异常|验证/.test(message))) {
+        const challengeUrl = approvedChallengeUrl(text(error.redirect), context.origin);
+        throw flare.error({
+          code: "ChallengeRequired",
+          message: { key: "error.challengeRequired", fallback: "\u77E5\u4E4E\u8981\u6C42\u5B8C\u6210\u5B89\u5168\u9A8C\u8BC1\u540E\u624D\u80FD\u7EE7\u7EED\u9605\u8BFB" },
+          challenge: { url: challengeUrl }
+        });
+      }
       failRemoteMessage("Remote", message, "error.remote", "\u77E5\u4E4E\u63A5\u53E3\u8FD4\u56DE\u9519\u8BEF", errorCode || void 0);
     }
     return root;
+  }
+  function approvedChallengeUrl(raw, origin) {
+    const trimmed = raw.trim().split("#")[0];
+    if (trimmed && (trimmed === origin || trimmed.startsWith(origin + "/")) && !/[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+      return trimmed;
+    }
+    return origin + "/";
+  }
+  function sanitizeUserAgent(value) {
+    const clean = (value ?? "").trim();
+    if (!clean || clean.length > 1024 || /[\u0000-\u001f\u007f]/.test(clean)) return void 0;
+    return clean;
+  }
+  function parseSetCookieHeaders(headers) {
+    const updates = [];
+    for (const [headerName, values] of Object.entries(headers)) {
+      if (headerName.toLowerCase() !== "set-cookie") continue;
+      for (const raw of values) {
+        const pair = raw.split(";", 1)[0];
+        const eq = pair.indexOf("=");
+        if (eq <= 0) continue;
+        const name = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1).trim();
+        if (!SESSION_COOKIE_NAMES.has(name) || !value) continue;
+        updates.push({ name, value });
+      }
+    }
+    return updates;
+  }
+  function mergeCookieUpdates(existing, updates) {
+    if (!updates.length) return existing;
+    const map = /* @__PURE__ */ new Map();
+    for (const cookie of existing) map.set(cookie.name, cookie.value);
+    for (const cookie of updates) map.set(cookie.name, cookie.value);
+    return [...map.entries()].map(([name, value]) => ({ name, value }));
+  }
+  async function readCredentialSnapshot() {
+    try {
+      const snapshot = await flare.credential.read({ withRevision: true });
+      if (snapshot && typeof snapshot === "object" && "value" in snapshot && typeof snapshot.revision === "string") {
+        return snapshot;
+      }
+      return { value: snapshot };
+    } catch {
+      return { value: await flare.credential.read() };
+    }
+  }
+  async function replaceCredentialOptimistic(value, revision) {
+    if (revision) {
+      const replaced = await flare.credential.replace(value, { expectedRevision: revision });
+      if (replaced) return;
+      const latest = await readCredentialSnapshot();
+      if (latest.revision) {
+        await flare.credential.replace(value, { expectedRevision: latest.revision });
+        return;
+      }
+    }
+    await flare.credential.replace(value);
+  }
+  async function syncResponseCookies(headers, context) {
+    if (context.scope !== "account" || !context.credentialAvailable) return;
+    const updates = parseSetCookieHeaders(headers);
+    if (!updates.length) return;
+    try {
+      const snapshot = await readCredentialSnapshot();
+      const stored = asObject(snapshot.value);
+      if (!stored) return;
+      const existing = parseStoredCookies(stored.cookies);
+      const changed = updates.some((u) => cookieValue(existing, u.name) !== u.value);
+      if (!changed) return;
+      const merged = mergeCookieUpdates(existing, updates);
+      const next = {
+        ...stored,
+        cookies: merged,
+        dc0: cookieValue(merged, "d_c0") || text(stored.dc0),
+        xsrf: cookieValue(merged, "_xsrf") || text(stored.xsrf)
+      };
+      if (snapshot.revision) {
+        await flare.credential.replace(next, { expectedRevision: snapshot.revision });
+      } else {
+        await flare.credential.replace(next);
+      }
+    } catch {
+    }
   }
   async function readAuth() {
     const stored = asObject(await flare.credential.read());
@@ -1602,13 +1730,14 @@
       fail("AuthenticationRequired", "error.loginMissingDc0", "\u77E5\u4E4E\u767B\u5F55\u7F3A\u5C11 d_c0\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
     const xsrf = text(stored.xsrf) || cookieValue(cookies, "_xsrf") || cookieValue(cookies, "xsrf");
+    const userAgent = sanitizeUserAgent(text(stored.userAgent));
     const userId = text(stored.userId).trim();
     const urlToken = text(stored.urlToken).trim();
     if (userId && urlToken) {
       URL_TOKEN_CACHE.set(userId, urlToken);
       URL_TOKEN_CACHE.set(urlToken, urlToken);
     }
-    return { cookies, dc0, xsrf };
+    return { cookies, dc0, xsrf, ...userAgent ? { userAgent } : {} };
   }
   function parseStoredCookies(value) {
     const list = Array.isArray(value) ? value : [];
@@ -1622,18 +1751,18 @@
     }
     return cookies;
   }
-  function signedHeaders(path, auth, post) {
+  async function signedHeaders(path, auth) {
+    const digest = await flare.crypto.md5(ZSE93 + "+" + path + "+" + auth.dc0);
     const headers = {
       Accept: "application/json, text/plain, */*",
       "Accept-Language": "zh-CN,zh;q=0.9",
       Referer: ZHIHU_ORIGIN + "/",
-      "User-Agent": USER_AGENT,
+      "User-Agent": auth.userAgent || USER_AGENT,
       "x-requested-with": "fetch",
       "x-zse-93": ZSE93,
-      "x-zse-96": "2.0_" + encryptZseV4(md5Hex(ZSE93 + "+" + path + "+" + auth.dc0))
+      "x-zse-96": "2.0_" + encryptZseV4(digest)
     };
     if (auth.xsrf) headers["x-xsrftoken"] = auth.xsrf;
-    if (post) headers["Content-Type"] = "application/json";
     return headers;
   }
   async function hostRequest(request) {
@@ -2396,150 +2525,6 @@
     bytes[offset + 2] = value >>> 8 & 255;
     bytes[offset + 3] = value & 255;
   }
-  function md5Hex(value) {
-    const message = utf8Bytes(value);
-    const bitLengthLow = message.length << 3 >>> 0;
-    const bitLengthHigh = Math.floor(message.length / 536870912) >>> 0;
-    const paddedLength = (Math.floor((message.length + 8) / 64) + 1) * 64;
-    const padded = new Uint8Array(paddedLength);
-    padded.set(message);
-    padded[message.length] = 128;
-    for (let index = 0; index < 4; index += 1) {
-      padded[paddedLength - 8 + index] = bitLengthLow >>> 8 * index & 255;
-      padded[paddedLength - 4 + index] = bitLengthHigh >>> 8 * index & 255;
-    }
-    let a0 = 1732584193;
-    let b0 = 4023233417;
-    let c0 = 2562383102;
-    let d0 = 271733878;
-    const words = new Array(16);
-    for (let offset = 0; offset < padded.length; offset += 64) {
-      for (let index = 0; index < 16; index += 1) {
-        const wordOffset = offset + index * 4;
-        words[index] = padded[wordOffset] | padded[wordOffset + 1] << 8 | padded[wordOffset + 2] << 16 | padded[wordOffset + 3] << 24;
-      }
-      let a = a0;
-      let b = b0;
-      let c = c0;
-      let d = d0;
-      for (let index = 0; index < 64; index += 1) {
-        let f;
-        let g;
-        if (index < 16) {
-          f = b & c | ~b & d;
-          g = index;
-        } else if (index < 32) {
-          f = d & b | ~d & c;
-          g = (5 * index + 1) % 16;
-        } else if (index < 48) {
-          f = b ^ c ^ d;
-          g = (3 * index + 5) % 16;
-        } else {
-          f = c ^ (b | ~d);
-          g = 7 * index % 16;
-        }
-        const nextD = c;
-        c = b;
-        b = b + rotateLeft(a + f + MD5_K[index] + words[g] >>> 0, MD5_S[index]) >>> 0;
-        a = d;
-        d = nextD;
-      }
-      a0 = a0 + a >>> 0;
-      b0 = b0 + b >>> 0;
-      c0 = c0 + c >>> 0;
-      d0 = d0 + d >>> 0;
-    }
-    return littleEndianHex(a0) + littleEndianHex(b0) + littleEndianHex(c0) + littleEndianHex(d0);
-  }
-  var MD5_S = [
-    7,
-    12,
-    17,
-    22,
-    7,
-    12,
-    17,
-    22,
-    7,
-    12,
-    17,
-    22,
-    7,
-    12,
-    17,
-    22,
-    5,
-    9,
-    14,
-    20,
-    5,
-    9,
-    14,
-    20,
-    5,
-    9,
-    14,
-    20,
-    5,
-    9,
-    14,
-    20,
-    4,
-    11,
-    16,
-    23,
-    4,
-    11,
-    16,
-    23,
-    4,
-    11,
-    16,
-    23,
-    4,
-    11,
-    16,
-    23,
-    6,
-    10,
-    15,
-    21,
-    6,
-    10,
-    15,
-    21,
-    6,
-    10,
-    15,
-    21,
-    6,
-    10,
-    15,
-    21
-  ];
-  var MD5_K = (() => {
-    const table = new Array(64);
-    for (let index = 0; index < 64; index += 1) {
-      table[index] = Math.floor(
-        Math.abs(Math.sin(index + 1)) * 4294967296
-      ) >>> 0;
-    }
-    return table;
-  })();
-  function littleEndianHex(value) {
-    const bytes = [
-      value & 255,
-      value >>> 8 & 255,
-      value >>> 16 & 255,
-      value >>> 24 & 255
-    ];
-    let output = "";
-    for (const byte of bytes) {
-      output += HEX[byte >>> 4] + HEX[byte & 15];
-    }
-    return output;
-  }
-  var HEX = "0123456789abcdef";
   function utf8Bytes(value) {
     const bytes = [];
     for (let index = 0; index < value.length; index += 1) {

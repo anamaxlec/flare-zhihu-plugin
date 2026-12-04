@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-Hans" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>知乎阅读设置</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <div class="hero-row">
+        <h1 data-i18n="title">知乎</h1>
+        <button id="themeToggle" type="button" class="icon-chip" aria-label="切换外观"></button>
+      </div>
+      <div class="hero-meta">
+        <span class="badge" data-i18n="readonlyBadge">只读模式</span>
+        <span class="hero-note" data-i18n="subtitle">不含赞同、关注、评论与发想法，降低账号风控风险</span>
+      </div>
+    </header>
+
+    <section class="section">
+      <h2 class="section-label" data-i18n="sectionFeed">信息流过滤</h2>
+      <div class="m3-group">
+        <label class="m3-item m3-switch-row">
+          <span class="m3-item-text">
+            <span class="m3-item-title" data-i18n="hidePaidLabel">隐藏盐选 / 付费内容</span>
+            <span class="m3-item-desc" data-i18n="hidePaidHint">过滤推荐和关注流中的盐选专栏与付费推广条目</span>
+          </span>
+          <span class="m3-switch">
+            <input id="hidePaidContent" type="checkbox" role="switch">
+            <span class="m3-switch-track" aria-hidden="true"><span class="m3-switch-thumb"></span></span>
+          </span>
+        </label>
+
+        <label class="m3-item m3-switch-row">
+          <span class="m3-item-text">
+            <span class="m3-item-title" data-i18n="hideVideoLabel">隐藏视频卡片</span>
+            <span class="m3-item-desc" data-i18n="hideVideoHint">在信息流中跳过知乎视频（zvideo）条目</span>
+          </span>
+          <span class="m3-switch">
+            <input id="hideVideoItems" type="checkbox" role="switch">
+            <span class="m3-switch-track" aria-hidden="true"><span class="m3-switch-thumb"></span></span>
+          </span>
+        </label>
+
+        <div class="m3-item m3-field-item">
+          <div class="m3-item-text">
+            <span class="m3-item-title" data-i18n="keywordsLabel">关键词屏蔽</span>
+            <span class="m3-item-desc" data-i18n="keywordsHint">标题或摘要包含任意关键词时自动隐藏，支持换行或逗号分隔</span>
+          </div>
+          <textarea id="blockedKeywords" class="m3-textarea" rows="2" placeholder="例如：广告, 推广"></textarea>
+          <div class="m3-field-footer">
+            <div id="keywordChips" class="chip-row"></div>
+            <button id="saveKeywords" type="button" class="m3-tonal-btn" data-i18n="applyKeywords">应用屏蔽词</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2 class="section-label" data-i18n="sectionDetail">详情与评论</h2>
+      <div class="m3-group">
+        <div class="m3-item m3-field-item">
+          <div class="m3-item-text">
+            <span class="m3-item-title" data-i18n="answerSortLabel">问题页回答默认排序</span>
+            <span class="m3-item-desc" data-i18n="answerSortHint">打开问题详情时优先使用的回答排序方式</span>
+          </div>
+          <div class="m3-segmented" role="radiogroup" aria-label="问题页回答默认排序" data-group="defaultAnswerSort">
+            <button type="button" class="m3-seg-btn" data-value="default" role="radio" aria-checked="true">
+              <span class="m3-seg-check" aria-hidden="true">✓</span>
+              <span data-i18n="sortDefault">默认排序</span>
+            </button>
+            <button type="button" class="m3-seg-btn" data-value="updated" role="radio" aria-checked="false">
+              <span class="m3-seg-check" aria-hidden="true">✓</span>
+              <span data-i18n="sortNewest">最新排序</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="m3-item m3-field-item">
+          <div class="m3-item-text">
+            <span class="m3-item-title" data-i18n="commentSortLabel">评论区默认排序</span>
+            <span class="m3-item-desc" data-i18n="commentSortHint">打开回答、文章或想法评论时的默认顺序</span>
+          </div>
+          <div class="m3-segmented" role="radiogroup" aria-label="评论区默认排序" data-group="defaultCommentSort">
+            <button type="button" class="m3-seg-btn" data-value="score" role="radio" aria-checked="true">
+              <span class="m3-seg-check" aria-hidden="true">✓</span>
+              <span data-i18n="sortDefault">默认排序</span>
+            </button>
+            <button type="button" class="m3-seg-btn" data-value="ts" role="radio" aria-checked="false">
+              <span class="m3-seg-check" aria-hidden="true">✓</span>
+              <span data-i18n="sortNewest">最新排序</span>
+            </button>
+          </div>
+        </div>
+
+        <label class="m3-item m3-switch-row">
+          <span class="m3-item-text">
+            <span class="m3-item-title" data-i18n="previewsLabel">显示楼中楼预览</span>
+            <span class="m3-item-desc" data-i18n="previewsHint">关闭可减少额外子评论请求，加快加载并降低触发风控概率</span>
+          </span>
+          <span class="m3-switch">
+            <input id="showCommentPreviews" type="checkbox" role="switch">
+            <span class="m3-switch-track" aria-hidden="true"><span class="m3-switch-thumb"></span></span>
+          </span>
+        </label>
+      </div>
+    </section>
+
+    <div class="footer-actions">
+      <button id="reset" type="button" class="m3-outlined-btn" data-i18n="reset">恢复默认设置</button>
+    </div>
+  </main>
+
+  <div id="snackbar" class="m3-snackbar" role="status" aria-live="polite"></div>
+  <script type="module" src="settings.mjs"></script>
+</body>
+</html>
