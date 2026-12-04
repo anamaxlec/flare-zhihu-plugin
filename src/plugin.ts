@@ -3,18 +3,24 @@ const SESSION_CHALLENGE_CAPABILITY = "flare.datasource.session-challenge/v1";
 const TIMELINE_CAPABILITY = "flare.datasource.timeline/v1";
 const ARTICLE_CAPABILITY = "flare.datasource.article/v1";
 const POST_CAPABILITY = "flare.datasource.post/v1";
+const COMPOSE_CAPABILITY = "flare.datasource.compose/v2";
 const TAB_CATALOG_CAPABILITY = "flare.datasource.tab-catalog/v1";
 const NOTIFICATION_CAPABILITY = "flare.datasource.notification/v1";
 const SEARCH_CAPABILITY = "flare.datasource.search/v1";
 const PROFILE_CAPABILITY = "flare.datasource.profile/v1";
 
-// C1: Strictly read-only capabilities; no vote/follow/comment/publish mutations.
+// C1: Strictly read-only plugin; compose/v2 is declared only as a disabled stub so Flare renders read-only Reply counts next to Favourite counts.
+const READ_ONLY_COMPOSE_CONFIG: ComposeConfigV2 = {
+  supportedTypes: ["reply"],
+};
+
 const ACCOUNT_CAPABILITIES: Record<string, string[]> = {
   [ACCOUNT_CAPABILITIES_CAPABILITY]: ["negotiate"],
   [SESSION_CHALLENGE_CAPABILITY]: ["complete"],
   [TIMELINE_CAPABILITY]: ["page"],
   [ARTICLE_CAPABILITY]: ["detail", "comments"],
   [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage"],
+  [COMPOSE_CAPABILITY]: ["publish"],
   [TAB_CATALOG_CAPABILITY]: ["page"],
   [NOTIFICATION_CAPABILITY]: ["page", "badge"],
   [SEARCH_CAPABILITY]: ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
@@ -179,6 +185,7 @@ defineFlareSocialPlugin({
               url: "https://www.zhihu.com/people/" + encodeURIComponent(urlToken || userId),
             },
             capabilities: ACCOUNT_CAPABILITIES,
+            composeConfig: READ_ONLY_COMPOSE_CONFIG,
           },
         };
       },
@@ -188,7 +195,16 @@ defineFlareSocialPlugin({
     accountCapabilities: {
       async negotiate() {
         await readAuth();
-        return { capabilities: ACCOUNT_CAPABILITIES };
+        return {
+          capabilities: ACCOUNT_CAPABILITIES,
+          composeConfig: READ_ONLY_COMPOSE_CONFIG,
+        };
+      },
+    },
+    compose: {
+      async publish() {
+        // C1: Never issue write mutations to Zhihu.
+        fail("Unsupported", "error.readOnly", "知乎插件为只读模式，不支持回复或发帖");
       },
     },
     sessionChallenge: {
@@ -558,26 +574,15 @@ async function loadContentPost(
   return post;
 }
 
-function readOnlyVoteActions(count: number | undefined): ActionDescriptorV1[] | undefined {
-  // C1: Keep vote count visible as a disabled indicator; never expose write actions.
-  if (count === undefined) return undefined;
-  return [{ action: "Favourite", enabled: false, count }];
-}
-
-function commentCountLabel(count: number | undefined, context: PluginInvocationContextV1): string | undefined {
-  if (count === undefined) return undefined;
-  const chinese = context.locale.toLowerCase().startsWith("zh");
-  return chinese
-    ? count + " 条评论"
-    : count + (count === 1 ? " comment" : " comments");
-}
-
-function replyCountLabel(count: number | undefined, context: PluginInvocationContextV1): string | undefined {
-  if (!count) return undefined;
-  const chinese = context.locale.toLowerCase().startsWith("zh");
-  return chinese
-    ? count + " 条回复"
-    : count + (count === 1 ? " reply" : " replies");
+function readOnlyPostActions(
+  voteCount: number | undefined,
+  replyCount?: number | undefined,
+): ActionDescriptorV1[] | undefined {
+  // C1: Keep reply and vote counts visible as disabled read-only indicators; never expose write actions.
+  const actions: ActionDescriptorV1[] = [];
+  if (replyCount !== undefined) actions.push({ action: "Reply", enabled: false, count: replyCount });
+  if (voteCount !== undefined) actions.push({ action: "Favourite", enabled: false, count: voteCount });
+  return actions.length ? actions : undefined;
 }
 
 function resolvedContentRef(id: string): ArticleRef | undefined {
@@ -1341,7 +1346,7 @@ function mapAnswerPreview(
   return {
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
-    authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
+    authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
       createdAtOverride ??
       isoFromTimestamp(target.created_time ?? target.updated_time) ??
@@ -1362,7 +1367,7 @@ function mapAnswerPreview(
         encodeURIComponent(id)
       : "https://www.zhihu.com/answer/" + encodeURIComponent(id),
     favouritesCount: voteCount,
-    actions: readOnlyVoteActions(voteCount),
+    actions: readOnlyPostActions(voteCount, commentCount),
     repliesCount: commentCount,
   } as PostV1;
 }
@@ -1384,7 +1389,7 @@ function mapArticlePreview(
   return {
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
-    authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
+    authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
       createdAtOverride ??
       isoFromTimestamp(
@@ -1404,7 +1409,7 @@ function mapArticlePreview(
     mediaClickPolicy: "openTarget",
     url: "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(id),
     favouritesCount: voteCount,
-    actions: readOnlyVoteActions(voteCount),
+    actions: readOnlyPostActions(voteCount, commentCount),
     repliesCount: commentCount,
   } as PostV1;
 }
@@ -1424,7 +1429,7 @@ function mapPinPreview(
   return {
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
-    authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
+    authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
       isoFromTimestamp(target.created ?? target.created_time) ?? nowIso(),
     content: { format: "html", value: titleAndBody(title, excerpt) },
@@ -1434,7 +1439,7 @@ function mapPinPreview(
     mediaClickPolicy: "openTarget",
     url: ZHIHU_ORIGIN + "/pin/" + id,
     favouritesCount: voteCount,
-    actions: readOnlyVoteActions(voteCount),
+    actions: readOnlyPostActions(voteCount, commentCount),
     repliesCount: commentCount,
   } as PostV1;
 }
@@ -1492,8 +1497,9 @@ function mapQuestionPreview(
     detailType: full ? "post" : "article",
     url: "https://www.zhihu.com/question/" + encodeURIComponent(id),
     repliesCount: answerCount,
+    actions: readOnlyPostActions(undefined, answerCount),
     ...(full ? { sourceChannel: { id: "zhihu-question", name: chinese ? "知乎问题" : "Zhihu Question" } } : {}),
-  };
+  } as PostV1;
 }
 
 function mapVideoPreview(
@@ -1514,7 +1520,7 @@ function mapVideoPreview(
   return {
     key: { id: "video:" + id, host: accountHost(context) },
     author: mapAuthor(target.author, context),
-    authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
+    authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
       isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated,
@@ -1528,7 +1534,7 @@ function mapVideoPreview(
     detailType: "link",
     url,
     favouritesCount: voteCount,
-    actions: readOnlyVoteActions(voteCount),
+    actions: readOnlyPostActions(voteCount, commentCount),
     repliesCount: commentCount,
   } as PostV1;
 }
@@ -1843,12 +1849,12 @@ function mapComment(
   const previewReplyLabel = compactPreview && replyTo
     ? (chinese ? "回复 @" + replyTo : "to @" + replyTo)
     : undefined;
-  const rootReplyLabel = !isChild && !compactPreview ? replyCountLabel(childCount, context) : undefined;
-  const extraSubtitle = [...new Set([previewReplyLabel, ...tags, rootReplyLabel].filter(Boolean))].join(" · ");
+  const extraSubtitle = [...new Set([previewReplyLabel, ...tags].filter(Boolean))].join(" · ");
   const target: NavigationTargetV1 | undefined = targetOverride ?? (linkToReplies && !isChild && childCount
     ? { type: "post", key: { id: "comment-replies:" + id, host: accountHost(context) } }
     : undefined);
   const voteCount = numberOrUndefined(comment.vote_count ?? comment.like_count);
+  const replyCount = isChild ? undefined : childCount;
   return {
     key: { id: "comment:" + id, host: accountHost(context) },
     author: mapAuthor(authorObject, context),
@@ -1863,8 +1869,8 @@ function mapComment(
     target,
     url,
     favouritesCount: voteCount,
-    actions: compactPreview ? undefined : readOnlyVoteActions(voteCount),
-    repliesCount: isChild ? undefined : childCount,
+    actions: compactPreview ? undefined : readOnlyPostActions(voteCount, replyCount),
+    repliesCount: replyCount,
   } as PostV1;
 }
 

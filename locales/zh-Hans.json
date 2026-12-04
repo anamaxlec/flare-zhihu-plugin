@@ -53,5 +53,6 @@
   "error.emptyBody": "知乎没有返回内容",
   "error.invalidJson": "知乎没有返回 JSON",
   "error.remote": "知乎接口返回错误",
-  "error.network": "网络请求失败"
+  "error.network": "网络请求失败",
+  "error.readOnly": "知乎插件为只读模式，不支持回复或发帖"
 }

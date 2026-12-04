@@ -538,11 +538,12 @@ const plugin = definitions[0];
 const manifest = JSON.parse(
   await readFile(new URL("../manifest.json", import.meta.url), "utf8"),
 );
-// C1: Verify strictly read-only capabilities (no compose, relation, or post.mutate)
+// C1: Strictly read-only plugin (compose/v2 publish stub rejects all writes, used only for disabled Reply counters)
 assert.equal(manifest.platform.capabilities["flare.datasource.compose/v1"], undefined);
+assert.deepEqual(manifest.platform.composeDefaults, { supportedTypes: ["reply"] });
 assert.equal(manifest.platform.capabilities["flare.datasource.relation/v1"], undefined);
 assert.equal(manifest.platform.capabilities["flare.datasource.post/v1"].operations.mutate, undefined);
-assert.equal(plugin.capabilities.compose, undefined);
+assert.equal(typeof plugin.capabilities.compose?.publish, "function");
 assert.equal(plugin.capabilities.relation, undefined);
 assert.equal(plugin.capabilities.post.mutate, undefined);
 assert.equal(manifest.platform.allowCustomOrigin, false);
@@ -555,6 +556,7 @@ const services = {
   "flare.datasource.timeline/v1": plugin.capabilities.timeline,
   "flare.datasource.article/v1": plugin.capabilities.article,
   "flare.datasource.post/v1": plugin.capabilities.post,
+  "flare.datasource.compose/v2": plugin.capabilities.compose,
   "flare.datasource.tab-catalog/v1": plugin.capabilities.tabCatalog,
   "flare.datasource.notification/v1": plugin.capabilities.notification,
   "flare.datasource.search/v1": plugin.capabilities.search,
@@ -654,7 +656,11 @@ assert.equal(recommend.items[0].post.key.id, "answer:123");
 assert.equal(recommend.items[0].post.detailType, "post");
 assert.deepEqual(Array.from(recommend.items[0].post.sourceLanguages ?? []), ["zh-Hans"]);
 assert.equal(recommend.items[0].post.author.key.id, "u1");
-assert.equal(recommend.items[0].post.authorSubtitle, "7 条评论 · 开发者");
+assert.equal(recommend.items[0].post.authorSubtitle, "开发者");
+assert.deepEqual(JSON.parse(JSON.stringify(recommend.items[0].post.actions)), [
+  { action: "Reply", enabled: false, count: 7 },
+  { action: "Favourite", enabled: false, count: 42 },
+]);
 assert.equal(recommend.items[0].post.media[0].url, "https://pic1.zhimg.com/cover.jpg");
 assert.equal(recommend.endReached, false);
 const recommendOlder = await plugin.capabilities.timeline.page(
@@ -731,7 +737,7 @@ const followingTimeline = await plugin.capabilities.timeline.page(
 );
 assert.equal(followingTimeline.items.length, 2);
 assert.equal(followingTimeline.items[0].post.key.id, "answer:321");
-assert.equal(followingTimeline.items[0].post.authorSubtitle, "1 条评论");
+assert.equal(followingTimeline.items[0].post.authorSubtitle, "");
 assert.equal(
   followingTimeline.items[0].presentation.message.text,
   "赞同了",
@@ -927,6 +933,11 @@ assert.equal(moreQuestionAnswers.items[0].post.key.id, "answer:124");
 const negotiated = await plugin.capabilities.accountCapabilities.negotiate({ currentCapabilities: {} }, context);
 assert.ok(negotiated.capabilities["flare.datasource.post/v1"].includes("contextTabs"));
 assert.ok(negotiated.capabilities["flare.datasource.post/v1"].includes("contextPage"));
+assert.deepEqual(Array.from(negotiated.composeConfig?.supportedTypes ?? []), ["reply"]);
+await assert.rejects(
+  plugin.capabilities.compose.publish({ text: "test", visibility: "public" }, context),
+  (err) => err.code === "Unsupported",
+);
 
 const qTabs = await plugin.capabilities.post.contextTabs({ key: questionKey }, context);
 assert.deepEqual(Array.from(qTabs.tabs, (t) => t.id), ["answers"]);
@@ -1077,10 +1088,13 @@ const discoveryPosts = await plugin.capabilities.search.discoverPosts({ query: "
 assert.equal(discoveryPosts.items[0].post.key.id, questionKey.id);
 
 // Read-only counter actions only (C1)
-assert.equal(recommend.items[0].post.actions.length, 1);
-assert.equal(recommend.items[0].post.actions[0].action, "Favourite");
+assert.equal(recommend.items[0].post.actions.length, 2);
+assert.equal(recommend.items[0].post.actions[0].action, "Reply");
 assert.equal(recommend.items[0].post.actions[0].enabled, false);
-assert.equal(recommend.items[0].post.actions[0].count, 42);
+assert.equal(recommend.items[0].post.actions[0].count, 7);
+assert.equal(recommend.items[0].post.actions[1].action, "Favourite");
+assert.equal(recommend.items[0].post.actions[1].enabled, false);
+assert.equal(recommend.items[0].post.actions[1].count, 42);
 
 // Notification badge (v2 read-only)
 const badge = await plugin.capabilities.notification.badge({}, context);

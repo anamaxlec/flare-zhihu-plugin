@@ -91,6 +91,11 @@
           "contextPage": { "directions": ["refresh", "older"] }
         }
       },
+      "flare.datasource.compose/v2": {
+        "operations": {
+          "publish": {}
+        }
+      },
       "flare.datasource.tab-catalog/v1": {
         "operations": {
           "page": { "directions": ["refresh", "older"] }
@@ -121,6 +126,9 @@
           "followers": {}
         }
       }
+    },
+    "composeDefaults": {
+      "supportedTypes": ["reply"]
     },
     "timelines": [
       {

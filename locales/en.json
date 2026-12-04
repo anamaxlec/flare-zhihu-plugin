@@ -53,5 +53,6 @@
   "error.emptyBody": "Zhihu returned an empty response",
   "error.invalidJson": "Zhihu did not return valid JSON",
   "error.remote": "Zhihu API returned an error",
-  "error.network": "Network request failed"
+  "error.network": "Network request failed",
+  "error.readOnly": "Zhihu plugin is read-only and does not support replying or posting"
 }

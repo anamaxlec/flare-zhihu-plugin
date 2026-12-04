@@ -6,16 +6,21 @@
   var TIMELINE_CAPABILITY = "flare.datasource.timeline/v1";
   var ARTICLE_CAPABILITY = "flare.datasource.article/v1";
   var POST_CAPABILITY = "flare.datasource.post/v1";
+  var COMPOSE_CAPABILITY = "flare.datasource.compose/v2";
   var TAB_CATALOG_CAPABILITY = "flare.datasource.tab-catalog/v1";
   var NOTIFICATION_CAPABILITY = "flare.datasource.notification/v1";
   var SEARCH_CAPABILITY = "flare.datasource.search/v1";
   var PROFILE_CAPABILITY = "flare.datasource.profile/v1";
+  var READ_ONLY_COMPOSE_CONFIG = {
+    supportedTypes: ["reply"]
+  };
   var ACCOUNT_CAPABILITIES = {
     [ACCOUNT_CAPABILITIES_CAPABILITY]: ["negotiate"],
     [SESSION_CHALLENGE_CAPABILITY]: ["complete"],
     [TIMELINE_CAPABILITY]: ["page"],
     [ARTICLE_CAPABILITY]: ["detail", "comments"],
     [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage"],
+    [COMPOSE_CAPABILITY]: ["publish"],
     [TAB_CATALOG_CAPABILITY]: ["page"],
     [NOTIFICATION_CAPABILITY]: ["page", "badge"],
     [SEARCH_CAPABILITY]: ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
@@ -141,7 +146,8 @@
                 avatarUrl: normalizeMediaUrl(text(root.avatar_url)),
                 url: "https://www.zhihu.com/people/" + encodeURIComponent(urlToken || userId)
               },
-              capabilities: ACCOUNT_CAPABILITIES
+              capabilities: ACCOUNT_CAPABILITIES,
+              composeConfig: READ_ONLY_COMPOSE_CONFIG
             }
           };
         }
@@ -151,7 +157,15 @@
       accountCapabilities: {
         async negotiate() {
           await readAuth();
-          return { capabilities: ACCOUNT_CAPABILITIES };
+          return {
+            capabilities: ACCOUNT_CAPABILITIES,
+            composeConfig: READ_ONLY_COMPOSE_CONFIG
+          };
+        }
+      },
+      compose: {
+        async publish() {
+          fail("Unsupported", "error.readOnly", "\u77E5\u4E4E\u63D2\u4EF6\u4E3A\u53EA\u8BFB\u6A21\u5F0F\uFF0C\u4E0D\u652F\u6301\u56DE\u590D\u6216\u53D1\u5E16");
         }
       },
       sessionChallenge: {
@@ -475,19 +489,11 @@
     if (!post) fail("InvalidResponse", "error.contentIncomplete", "\u77E5\u4E4E\u5185\u5BB9\u8D44\u6599\u4E0D\u5B8C\u6574");
     return post;
   }
-  function readOnlyVoteActions(count) {
-    if (count === void 0) return void 0;
-    return [{ action: "Favourite", enabled: false, count }];
-  }
-  function commentCountLabel(count, context) {
-    if (count === void 0) return void 0;
-    const chinese = context.locale.toLowerCase().startsWith("zh");
-    return chinese ? count + " \u6761\u8BC4\u8BBA" : count + (count === 1 ? " comment" : " comments");
-  }
-  function replyCountLabel(count, context) {
-    if (!count) return void 0;
-    const chinese = context.locale.toLowerCase().startsWith("zh");
-    return chinese ? count + " \u6761\u56DE\u590D" : count + (count === 1 ? " reply" : " replies");
+  function readOnlyPostActions(voteCount, replyCount) {
+    const actions = [];
+    if (replyCount !== void 0) actions.push({ action: "Reply", enabled: false, count: replyCount });
+    if (voteCount !== void 0) actions.push({ action: "Favourite", enabled: false, count: voteCount });
+    return actions.length ? actions : void 0;
   }
   function resolvedContentRef(id) {
     if (!/^\d+$/.test(id)) return void 0;
@@ -1088,7 +1094,7 @@
     return {
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
-      authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
+      authorSubtitle: authorSubtitleOf(target.author),
       createdAt: createdAtOverride ?? isoFromTimestamp(target.created_time ?? target.updated_time) ?? nowIso(),
       content: {
         format: "html",
@@ -1100,7 +1106,7 @@
       mediaClickPolicy: "openTarget",
       url: questionId ? "https://www.zhihu.com/question/" + encodeURIComponent(questionId) + "/answer/" + encodeURIComponent(id) : "https://www.zhihu.com/answer/" + encodeURIComponent(id),
       favouritesCount: voteCount,
-      actions: readOnlyVoteActions(voteCount),
+      actions: readOnlyPostActions(voteCount, commentCount),
       repliesCount: commentCount
     };
   }
@@ -1116,7 +1122,7 @@
     return {
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
-      authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
+      authorSubtitle: authorSubtitleOf(target.author),
       createdAt: createdAtOverride ?? isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated_time
       ) ?? nowIso(),
@@ -1130,7 +1136,7 @@
       mediaClickPolicy: "openTarget",
       url: "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(id),
       favouritesCount: voteCount,
-      actions: readOnlyVoteActions(voteCount),
+      actions: readOnlyPostActions(voteCount, commentCount),
       repliesCount: commentCount
     };
   }
@@ -1146,7 +1152,7 @@
     return {
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
-      authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
+      authorSubtitle: authorSubtitleOf(target.author),
       createdAt: isoFromTimestamp(target.created ?? target.created_time) ?? nowIso(),
       content: { format: "html", value: titleAndBody(title, excerpt) },
       sourceLanguages: zhihuSourceLanguages(title, excerpt),
@@ -1155,7 +1161,7 @@
       mediaClickPolicy: "openTarget",
       url: ZHIHU_ORIGIN + "/pin/" + id,
       favouritesCount: voteCount,
-      actions: readOnlyVoteActions(voteCount),
+      actions: readOnlyPostActions(voteCount, commentCount),
       repliesCount: commentCount
     };
   }
@@ -1201,6 +1207,7 @@
       detailType: full ? "post" : "article",
       url: "https://www.zhihu.com/question/" + encodeURIComponent(id),
       repliesCount: answerCount,
+      actions: readOnlyPostActions(void 0, answerCount),
       ...full ? { sourceChannel: { id: "zhihu-question", name: chinese ? "\u77E5\u4E4E\u95EE\u9898" : "Zhihu Question" } } : {}
     };
   }
@@ -1217,7 +1224,7 @@
     return {
       key: { id: "video:" + id, host: accountHost(context) },
       author: mapAuthor(target.author, context),
-      authorSubtitle: authorSubtitleOf(target.author, commentCountLabel(commentCount, context)),
+      authorSubtitle: authorSubtitleOf(target.author),
       createdAt: isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated
       ) ?? nowIso(),
@@ -1230,7 +1237,7 @@
       detailType: "link",
       url,
       favouritesCount: voteCount,
-      actions: readOnlyVoteActions(voteCount),
+      actions: readOnlyPostActions(voteCount, commentCount),
       repliesCount: commentCount
     };
   }
@@ -1459,10 +1466,10 @@
       ...asArray(comment.author_tag)
     ].map((entry) => text(asObject(entry)?.text).trim()).filter(Boolean);
     const previewReplyLabel = compactPreview && replyTo ? chinese ? "\u56DE\u590D @" + replyTo : "to @" + replyTo : void 0;
-    const rootReplyLabel = !isChild && !compactPreview ? replyCountLabel(childCount, context) : void 0;
-    const extraSubtitle = [...new Set([previewReplyLabel, ...tags, rootReplyLabel].filter(Boolean))].join(" \xB7 ");
+    const extraSubtitle = [...new Set([previewReplyLabel, ...tags].filter(Boolean))].join(" \xB7 ");
     const target = targetOverride ?? (linkToReplies && !isChild && childCount ? { type: "post", key: { id: "comment-replies:" + id, host: accountHost(context) } } : void 0);
     const voteCount = numberOrUndefined(comment.vote_count ?? comment.like_count);
+    const replyCount = isChild ? void 0 : childCount;
     return {
       key: { id: "comment:" + id, host: accountHost(context) },
       author: mapAuthor(authorObject, context),
@@ -1475,8 +1482,8 @@
       target,
       url,
       favouritesCount: voteCount,
-      actions: compactPreview ? void 0 : readOnlyVoteActions(voteCount),
-      repliesCount: isChild ? void 0 : childCount
+      actions: compactPreview ? void 0 : readOnlyPostActions(voteCount, replyCount),
+      repliesCount: replyCount
     };
   }
   function sanitizeSingleLine(value, maxLength = 1024) {
