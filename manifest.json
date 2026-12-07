@@ -103,8 +103,7 @@
       },
       "flare.datasource.notification/v1": {
         "operations": {
-          "page": { "directions": ["refresh", "older"] },
-          "badge": {}
+          "page": { "directions": ["refresh", "older"] }
         },
         "notificationFilters": ["all"]
       },

@@ -22,7 +22,7 @@
     [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage"],
     [COMPOSE_CAPABILITY]: ["publish"],
     [TAB_CATALOG_CAPABILITY]: ["page"],
-    [NOTIFICATION_CAPABILITY]: ["page", "badge"],
+    [NOTIFICATION_CAPABILITY]: ["page"],
     [SEARCH_CAPABILITY]: ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
     [PROFILE_CAPABILITY]: [
       "byId",
@@ -39,7 +39,6 @@
   var ANSWER_DETAIL_INCLUDE = "content,excerpt,voteup_count,comment_count,question.title,question.id,question.answer_count,question.follower_count,question.created,author.name,author.url_token,author.avatar_url,author.headline,created_time,updated_time";
   var ARTICLE_DETAIL_INCLUDE = "content,excerpt,voteup_count,comment_count,author.name,author.url_token,author.avatar_url,author.headline,created,updated,image_url";
   var QUESTION_DETAIL_INCLUDE = "detail,excerpt,author,answer_count,follower_count,visit_count,topics,created,created_time,updated_time";
-  var NOTIFICATION_BADGE_INCLUDE = "default_notifications_count,follow_notifications_count,vote_thank_notifications_count";
   var RECOMMEND_PATH = "/api/v3/feed/topstory/recommend";
   var PAGE_SIZE = 20;
   var MAX_PAGE_SIZE = 20;
@@ -196,9 +195,6 @@
       notification: {
         async page(request, context) {
           return loadNotifications(request.page, context);
-        },
-        async badge(_request, context) {
-          return loadNotificationBadge(context);
         }
       },
       search: {
@@ -533,11 +529,6 @@
       }
     }
     fail("NotFound", "error.contentNotFound", "\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
-  }
-  async function loadNotificationBadge(context) {
-    const root = await apiGet("/api/v4/me?include=" + NOTIFICATION_BADGE_INCLUDE, context);
-    const total = (numberOrUndefined(root.default_notifications_count) ?? 0) + (numberOrUndefined(root.follow_notifications_count) ?? 0) + (numberOrUndefined(root.vote_thank_notifications_count) ?? 0);
-    return { value: total };
   }
   async function completeSessionChallenge(request, context) {
     const path = "/api/v4/me";

@@ -89,9 +89,6 @@ function route(request) {
       url_token: "alice",
       user_type: "people",
       avatar_url: "https://pic1.zhimg.com/avatar.jpg",
-      default_notifications_count: 3,
-      follow_notifications_count: 1,
-      vote_thank_notifications_count: 2,
     });
   }
   if (path === "/api/v4/members/abc/pins") {
@@ -1116,9 +1113,12 @@ assert.equal(recommend.items[0].post.actions[1].action, "Favourite");
 assert.equal(recommend.items[0].post.actions[1].enabled, false);
 assert.equal(recommend.items[0].post.actions[1].count, 42);
 
-// Notification badge (v2 read-only)
-const badge = await plugin.capabilities.notification.badge({}, context);
-assert.equal(badge.value, 6);
+// Notification badge is omitted so unread counts cannot get stuck (C5)
+assert.equal(plugin.capabilities.notification.badge, undefined);
+assert.deepEqual(
+  Object.keys(manifest.platform.capabilities["flare.datasource.notification/v1"].operations),
+  ["page"],
+);
 
 // Deep link bare numeric answer resolution
 const deepLinkAnswer = await plugin.capabilities.post.detail({ key: { id: "123", host: "www.zhihu.com" } }, context);

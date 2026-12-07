@@ -22,7 +22,7 @@ const ACCOUNT_CAPABILITIES: Record<string, string[]> = {
   [POST_CAPABILITY]: ["detail", "context", "contextTabs", "contextPage"],
   [COMPOSE_CAPABILITY]: ["publish"],
   [TAB_CATALOG_CAPABILITY]: ["page"],
-  [NOTIFICATION_CAPABILITY]: ["page", "badge"],
+  [NOTIFICATION_CAPABILITY]: ["page"],
   [SEARCH_CAPABILITY]: ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
   [PROFILE_CAPABILITY]: [
     "byId",
@@ -46,8 +46,6 @@ const ARTICLE_DETAIL_INCLUDE =
   "content,excerpt,voteup_count,comment_count,author.name,author.url_token,author.avatar_url,author.headline,created,updated,image_url";
 const QUESTION_DETAIL_INCLUDE =
   "detail,excerpt,author,answer_count,follower_count,visit_count,topics,created,created_time,updated_time";
-const NOTIFICATION_BADGE_INCLUDE =
-  "default_notifications_count,follow_notifications_count,vote_thank_notifications_count";
 const RECOMMEND_PATH = "/api/v3/feed/topstory/recommend";
 const PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 20;
@@ -235,9 +233,6 @@ defineFlareSocialPlugin({
     notification: {
       async page(request, context) {
         return loadNotifications(request.page, context);
-      },
-      async badge(_request, context) {
-        return loadNotificationBadge(context);
       },
     },
     search: {
@@ -631,15 +626,6 @@ async function loadBareDeepLinkDetail(
     }
   }
   fail("NotFound", "error.contentNotFound", "这条知乎内容不存在或已被删除");
-}
-
-async function loadNotificationBadge(context: PluginInvocationContextV1): Promise<CountResultV1> {
-  const root = await apiGet("/api/v4/me?include=" + NOTIFICATION_BADGE_INCLUDE, context);
-  const total =
-    (numberOrUndefined(root.default_notifications_count) ?? 0) +
-    (numberOrUndefined(root.follow_notifications_count) ?? 0) +
-    (numberOrUndefined(root.vote_thank_notifications_count) ?? 0);
-  return { value: total };
 }
 
 async function completeSessionChallenge(

@@ -27,7 +27,7 @@ For a technical requirement, ask why and record only the real need behind it. Fo
 
 ## Goals
 
-- 在 Flare 1.8.1 上获得最完整、顺滑、低风控的知乎阅读体验：免手输域名一键添加账号、遇风控可直接弹窗验证恢复、提供离线阅读偏好设置、更完整的链接直达与通知提示，并持续优化阅读、评论和排版细节。
+- 在 Flare 1.8.1 上获得最完整、顺滑、低风控的知乎阅读体验：免手输域名一键添加账号、遇风控可直接弹窗验证恢复、提供离线阅读偏好设置、更完整的链接直达与通知查看，并持续优化阅读、评论和排版细节。
 
 ## Constraints
 
@@ -35,5 +35,6 @@ For a technical requirement, ask why and record only the real need behind it. Fo
 - C2. 以 Google Play 正式版 Flare 1.8.1 (build 6060) 为运行宿主，并在原仓库原地升级，保持插件身份、平台身份与既有账号登录态无缝继承 — because 用户通过原仓库升级至 1.8.1 后需要继续使用已登录账号且不破坏旧版用户。
 - C3. 知乎未登录请求会被服务端以鉴权错误拒绝，阅读内容需要已登录会话 — because 知乎线上接口要求登录态 Cookie 才返回热榜和信息流。
 - C4. 保留仓库现有的 `README.md` 与 `test/` 测试目录，不执行删除文档和测试的清理 — because 用户明确要求保留安装说明与自动化测试。
+- C5. 不提供通知未读角标（`notification.badge`），仅保留通知列表查看 — because 只读插件不在知乎服务端标记已读且 Flare 1.8.1 宿主在查看插件通知后不会清零或即时刷新角标，会导致未读数长期滞留。
 
 ## Temporary

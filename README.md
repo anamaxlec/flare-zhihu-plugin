@@ -14,7 +14,7 @@
 | `timeline` | 推荐、热榜、关注动态、个人收藏夹内容流 |
 | `tab-catalog` | 在「添加标签页」选择自己的知乎收藏夹并浏览 |
 | `article` / `post` | 原生阅读回答、专栏文章、想法和问题详情；支持问题回答与评论/楼中楼排序切换（`contextTabs` / `contextPage`） |
-| `notification` | 查看近期通知与未读通知角标（`page` + `badge`），已知目标可站内直达 |
+| `notification` | 查看近期通知（`page`），已知目标可站内直达 |
 | `search` | 综合搜索、找人、热搜词、发现页热榜与作者 |
 | `profile` | 用户资料、回答/文章/想法、关注与粉丝列表 |
 | Deep Links | 站内直达 `/people/{handle}`、`/question/{id}`、`/question/{qid}/answer/{aid}`、`/answer/{id}`、`/pin/{id}` |
