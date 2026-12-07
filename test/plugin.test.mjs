@@ -1292,4 +1292,140 @@ await assert.rejects(
 );
 overrideRoute = null;
 
+// Verify Zhihu built-in emoji rendering, comment stickers, and rich typography normalization
+overrideRoute = (request) => {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/api/v4/articles/950") {
+    return json({
+      id: "950",
+      title: "排版与表情测试",
+      author: { id: "u1", url_token: "alice", name: "Alice" },
+      content:
+        '<p>测试默认表情[捂脸]和[doge]，包子表情[666]，未知[不存在]和[toString]</p>' +
+        '<p>自带小图<img class="sticker" src="//pic1.zhimg.com/s.png" alt="[惊喜]"></p>' +
+        '<p>结论一<sup data-text="参考资料一" data-url="https://link.zhihu.com/?target=https%3A%2F%2Fexample.com%2Fref1" data-draft-node="inline" data-draft-type="reference" data-numero="1"><a href="#ref_1">[1]</a></sup>' +
+        '重复引用<sup data-text="参考资料一" data-url="https://example.com/ref1" data-draft-type="reference" data-numero="1">[1]</sup>' +
+        '和无链引用<sup data-text="纸质文献" data-draft-type="reference" data-numero="2">[2]</sup></p>' +
+        '<p>化学与数学：H<sub>2</sub>O、m<sup>2</sup>、10<sup>-3</sup>、x<sup>n</sup></p>' +
+        '<p>行内公式<span class="ztext-math" data-eeimg="1" data-tex="E=mc^2">E=mc^2</span>' +
+        '与公式图<img eeimg="2" alt="a^2+b^2=c^2" src="https://www.zhihu.com/equation?tex=a%5E2%2Bb%5E2%3Dc%5E2"></p>' +
+        '<hr/>' +
+        '<ol start="3"><li><p>第三步</p></li><li>第四步</li></ol>' +
+        '<div class="highlight"><pre><code class="language-js">function demo() {\n  return "[捂脸]";\n}</code></pre></div>' +
+        '<table><thead><tr><th>项目</th><th>数值</th></tr></thead><tbody><tr><td>A</td><td>100</td></tr></tbody></table>' +
+        '<a data-draft-type="link-card" data-text="知乎卡片标题" href="https://link.zhihu.com/?target=https%3A%2F%2Fexample.com%2Fcard"></a>',
+      created: 1700000500,
+    });
+  }
+  if (pathname === "/api/v4/articles/951") {
+    return json({
+      id: "951",
+      title: "原生 ReferenceList 测试",
+      author: { id: "u1", url_token: "alice", name: "Alice" },
+      content:
+        '<p>正文<sup data-text="条目" data-url="https://example.com/native" data-draft-type="reference" data-numero="1">[1]</sup></p>' +
+        '<h2>参考</h2><ol class="ReferenceList"><li id="ref_1"><a href="#ref_1_0">^</a>条目 <a href="https://example.com/native">link</a></li></ol>',
+      created: 1700000500,
+    });
+  }
+  if (pathname === "/api/v4/comment_v5/articles/950/root_comment") {
+    return json({
+      data: [{
+        id: "cs1",
+        author: { member: { id: "u2", url_token: "bob", name: "Bob" } },
+        content:
+          '<p>哈哈太真实了[飙泪笑][狗头]</p>' +
+          '<a class="comment_sticker" href="//pic1.zhimg.com/v2-sticker-anim.gif">贴纸</a>' +
+          '<img class="comment_sticker" src="//pic2.zhimg.com/v2-sticker-static.png">',
+        created_time: 1700000600,
+        vote_count: 5,
+      }],
+      paging: { is_end: true },
+    });
+  }
+  if (pathname === "/api/v3/feed/topstory/recommend") {
+    return json({
+      data: [{
+        type: "feed",
+        target: {
+          type: "answer",
+          id: "952",
+          question: { id: "456", title: "测试摘要表情[doge]" },
+          content:
+            '<p>开头公式<img eeimg="1" alt="x+1" src="https://www.zhihu.com/equation?tex=x%2B1">' +
+            '与表情<img class="sticker" src="//pic1.zhimg.com/s.png" alt="[捂脸]">和正文</p>' +
+            '<img src="//pic1.zhimg.com/real-cover.jpg">',
+          created_time: 1700000600,
+        },
+      }],
+      paging: { is_end: true },
+    });
+  }
+  return null;
+};
+
+const richArticle = await plugin.capabilities.article.detail(
+  { key: { id: "article:950", host: "www.zhihu.com" } },
+  context,
+);
+const richHtml = richArticle.content.value;
+assert.ok(richHtml.includes('<emoji target="https://pic1.zhimg.com/v2-b62e608e405aeb33cd52830218f561ea.png" alt="[捂脸]" />'));
+assert.ok(richHtml.includes('<emoji target="https://pic4.zhimg.com/v2-501ff2e1fb7cf3f9326ec5348dc8d84f.png" alt="[doge]" />'));
+assert.ok(richHtml.includes('<emoji target="https://pic3.zhimg.com/v2-35808905e85664eda2125a334fc7dff8.png" alt="[666]" />'));
+assert.ok(richHtml.includes("未知[不存在]和[toString]"));
+assert.ok(richHtml.includes('<img src="https://pic1.zhimg.com/s.png" alt="[惊喜]" />'));
+assert.ok(!richHtml.includes('<figure><img src="https://pic1.zhimg.com/s.png"'));
+assert.ok(richHtml.includes('<small><a href="https://example.com/ref1">[1]</a></small>'));
+assert.ok(richHtml.includes("<small>[2]</small>"));
+assert.ok(richHtml.includes("<p><b>参考</b></p>"));
+assert.equal((richHtml.match(/参考资料一/g) ?? []).length, 1, "deduplicates repeated footnote references");
+assert.ok(richHtml.includes("纸质文献"));
+assert.ok(richHtml.includes("H₂O、m²、10⁻³、x<small>n</small>"));
+assert.ok(richHtml.includes("<code>E=mc^2</code>"));
+assert.ok(richHtml.includes("<blockquote><code>a^2+b^2=c^2</code></blockquote>"));
+assert.ok(!richHtml.includes("equation?tex="));
+assert.ok(richHtml.includes("<center><small>———</small></center>"));
+assert.ok(richHtml.includes("<p>3. 第三步</p><p>4. 第四步</p>"));
+assert.ok(richHtml.includes("<blockquote><code>function demo() {<br/>&nbsp;&nbsp;return &quot;[捂脸]&quot;;<br/>}</code></blockquote>"));
+assert.ok(richHtml.includes("<blockquote><p><b>项目 | 数值</b></p><p>A | 100</p></blockquote>"));
+assert.ok(richHtml.includes('<blockquote><p><a href="https://example.com/card">知乎卡片标题</a></p></blockquote>'));
+
+const richArticleEn = await plugin.capabilities.article.detail(
+  { key: { id: "article:950", host: "www.zhihu.com" } },
+  { ...context, locale: "en" },
+);
+assert.ok(richArticleEn.content.value.includes("<p><b>References</b></p>"));
+
+const nativeRefArticle = await plugin.capabilities.article.detail(
+  { key: { id: "article:951", host: "www.zhihu.com" } },
+  context,
+);
+assert.equal((nativeRefArticle.content.value.match(/<b>参考<\/b>/g) ?? []).length, 0, "does not duplicate native ReferenceList");
+assert.ok(!nativeRefArticle.content.value.includes(">^<"), "strips backlink caret from native ReferenceList");
+assert.ok(nativeRefArticle.content.value.includes("<blockquote><p><small>1. 条目 "));
+
+const stickerComments = await plugin.capabilities.article.comments(
+  { key: { id: "article:950", host: "www.zhihu.com" }, page: refresh },
+  context,
+);
+const stickerComment = stickerComments.items.find((item) => item.type === "post").post;
+assert.ok(stickerComment.content.value.includes('<emoji target="https://pic4.zhimg.com/v2-3bb879be3497db9051c1953cdf98def6.png" alt="[飙泪笑]" />'));
+assert.ok(stickerComment.content.value.includes("[狗头]"), "preserves unknown shortcode [狗头]");
+assert.ok(!stickerComment.content.value.includes("comment_sticker"));
+assert.equal(stickerComment.media.length, 2);
+assert.equal(stickerComment.media[0].type, "gif");
+assert.equal(stickerComment.media[0].url, "https://pic1.zhimg.com/v2-sticker-anim.gif");
+assert.equal(stickerComment.media[1].type, "image");
+assert.equal(stickerComment.media[1].url, "https://pic2.zhimg.com/v2-sticker-static.png");
+
+const emojiFeed = await plugin.capabilities.timeline.page(
+  { timelineId: "recommend", page: refresh, parameters: {} },
+  context,
+);
+const emojiPost = emojiFeed.items[0].post;
+assert.ok(emojiPost.content.value.includes('<emoji target="https://pic4.zhimg.com/v2-501ff2e1fb7cf3f9326ec5348dc8d84f.png" alt="[doge]" />'));
+assert.ok(emojiPost.content.value.includes('<emoji target="https://pic1.zhimg.com/v2-b62e608e405aeb33cd52830218f561ea.png" alt="[捂脸]" />'));
+assert.equal(emojiPost.media[0].url, "https://pic1.zhimg.com/real-cover.jpg", "skips equation and sticker icons when picking cover image");
+overrideRoute = null;
+
 console.log("zhihu plugin tests passed");

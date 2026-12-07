@@ -1,5 +1,129 @@
 "use strict";
 (() => {
+  // src/zhihu-emojis.ts
+  var ZHIHU_EMOJIS = {
+    "[\u611F\u8C22]": "https://pic1.zhimg.com/v2-694cac2ec9f3c63f774e723f77d8c840.png",
+    "[\u54C7]": "https://picx.zhimg.com/v2-6a766571a6d6d3a4d8d16f433e5b284c.png",
+    "[\u6253\u62DB\u547C]": "https://picx.zhimg.com/v2-95c560d0c9c0491f6ef404cc010878fc.png",
+    "[\u63E1\u624B]": "https://pic2.zhimg.com/v2-f5aa165e86b5c9ed3b7bee821da59365.png",
+    "[\u653E\u5E73\u5FC3\u6001]": "https://picx.zhimg.com/v2-43971c41eb303aae4bf1ea2b42411125.png",
+    "[\u77E5\u4E4E\u76CA\u8702]": "https://pica.zhimg.com/v2-11d9b8b6edaae71e992f95007c777446.png",
+    "[\u767E\u5206\u767E\u8D5E]": "https://picx.zhimg.com/v2-27521d5ba23dfc1ea58fd9ebb220e304.png",
+    "[\u4E3A\u7231\u53D1\u4E4E]": "https://pic1.zhimg.com/v2-609b1f168acfa22d59fa09d3cb0846ee.png",
+    "[\u8111\u7206]": "https://pica.zhimg.com/v2-b6f53e9726998343e7713f564a422575.png",
+    "[\u8DEA\u4E86]": "https://picx.zhimg.com/v2-5f98ae37d404af62333f0d94a278903c.png",
+    "[\u6697\u4E2D\u5B66\u4E60]": "https://pica.zhimg.com/v2-5dc88b4f8cbc58d7597e2134a384e392.png",
+    "[\u533F\u4E86]": "https://pic1.zhimg.com/v2-c1e799b8357888525ec45793e8270306.png",
+    "[\u8C22\u9080]": "https://pic2.zhimg.com/v2-6fe2283baa639ae1d7c024487f1d68c7.png",
+    "[\u8D5E\u540C]": "https://pic2.zhimg.com/v2-419a1a3ed02b7cfadc20af558aabc897.png",
+    "[\u8E72]": "https://pic4.zhimg.com/v2-66e5de3da039ac969d3b9d4dc5ef3536.png",
+    "[\u7231]": "https://pic1.zhimg.com/v2-0942128ebfe78f000e84339fbb745611.png",
+    "[\u8036]": "https://pic2.zhimg.com/v2-f3b3b8756af8b42bd3cb534cbfdbe741.png",
+    "[\u60CA\u559C]": "https://pic1.zhimg.com/v2-5c9b7521eb16507c9d2f747f3a32a813.png",
+    "[\u601D\u8003]": "https://pic4.zhimg.com/v2-bffb2bf11422c5ef7d8949788114c2ab.png",
+    "[\u9177]": "https://pic4.zhimg.com/v2-c96dd18b15beb196b2daba95d26d9b1c.png",
+    "[\u4E1E\u76F8]": "https://picx.zhimg.com/v2-486e80773877135b29a25470a197b55d.png",
+    "[\u5927\u7B11]": "https://pic1.zhimg.com/v2-3ac403672728e5e91f5b2d3c095e415a.png",
+    "[\u5FAE\u7B11]": "https://pic1.zhimg.com/v2-3700cc07f14a49c6db94a82e989d4548.png",
+    "[\u6342\u8138]": "https://pic1.zhimg.com/v2-b62e608e405aeb33cd52830218f561ea.png",
+    "[\u6342\u5634]": "https://pic4.zhimg.com/v2-0e26b4bbbd86a0b74543d7898fab9f6a.png",
+    "[\u98D9\u6CEA\u7B11]": "https://pic4.zhimg.com/v2-3bb879be3497db9051c1953cdf98def6.png",
+    "[\u5BB3\u7F9E]": "https://pic4.zhimg.com/v2-52f8c87376792e927b6cf0896b726f06.png",
+    "[\u53EF\u601C]": "https://pic1.zhimg.com/v2-aa15ce4a2bfe1ca54c8bb6cc3ea6627b.png",
+    "[\u6211\u5417]": "https://picx.zhimg.com/v2-f1390e8bd832c821e1b88da4d163f7f3.png",
+    "[\u597D\u5947]": "https://pic2.zhimg.com/v2-72b9696632f66e05faaca12f1f1e614b.png",
+    "[\u6D41\u6CEA]": "https://pic4.zhimg.com/v2-dd613c7c81599bcc3085fc855c752950.png",
+    "[\u5927\u54ED]": "https://pic1.zhimg.com/v2-41f74f3795489083630fa29fde6c1c4d.png",
+    "[\u751F\u6C14]": "https://pic4.zhimg.com/v2-6a976b21fd50b9535ab3e5b17c17adc7.png",
+    "[\u60CA\u8BB6]": "https://pic4.zhimg.com/v2-0d9811a7961c96d84ee6946692a37469.png",
+    "[\u8C03\u76AE]": "https://pic1.zhimg.com/v2-76c864a7fd5ddc110965657078812811.png",
+    "[\u8870]": "https://pic1.zhimg.com/v2-d6d4d1689c2ce59e710aa40ab81c8f10.png",
+    "[\u53D1\u5446]": "https://pic2.zhimg.com/v2-7f09d05d34f03eab99e820014c393070.png",
+    "[\u673A\u667A]": "https://pic1.zhimg.com/v2-4e025a75f219cf79f6d1fda7726e297f.png",
+    "[\u5618]": "https://pic4.zhimg.com/v2-f80e1dc872d68d4f0b9ac76e8525d402.png",
+    "[\u5C34\u5C2C]": "https://pic3.zhimg.com/v2-b779f7eb3eac05cce39cc33e12774890.png",
+    "[\u9F20\u4E86]": "https://pic1.zhimg.com/v2-a33882dedf8a9ce493b9fc430bc011a0.png",
+    "[\u5C0F\u60C5\u7EEA]": "https://pic1.zhimg.com/v2-c65aaaa25730c59f5097aca04e606d88.png",
+    "[\u4E3A\u96BE]": "https://pic1.zhimg.com/v2-132ab52908934f6c3cd9166e51b99f47.png",
+    "[\u5403\u74DC]": "https://pic4.zhimg.com/v2-74ecc4b114fce67b6b42b7f602c3b1d6.png",
+    "[\u8BED\u585E]": "https://pic2.zhimg.com/v2-58e3ec448b58054fde642914ebb850f9.png",
+    "[\u770B\u770B\u4F60]": "https://pic3.zhimg.com/v2-4e4870fc6e57bb76e7e5924375cb20b6.png",
+    "[\u6487\u5634]": "https://pic2.zhimg.com/v2-1043b00a7b5776e2e6e1b0af2ab7445d.png",
+    "[\u9B54\u6027\u7B11]": "https://pic2.zhimg.com/v2-e6270881e74c90fc01994e8cd072bd3a.png",
+    "[\u6F5C\u6C34]": "https://pic1.zhimg.com/v2-99bb6a605b136b95e442f5b69efa2ccc.png",
+    "[\u53E3\u7F69]": "https://pic4.zhimg.com/v2-6551348276afd1eaf836551b93a94636.png",
+    "[\u5F00\u5FC3]": "https://pic2.zhimg.com/v2-c99cdc3629ff004f83ff44a952e5b716.png",
+    "[\u6ED1\u7A3D]": "https://pic4.zhimg.com/v2-8a8f1403a93ddd0a458bed730bebe19b.png",
+    "[\u7B11\u54ED]": "https://pic4.zhimg.com/v2-ca0015e8ed8462cfce839fba518df585.png",
+    "[\u767D\u773C]": "https://pic2.zhimg.com/v2-d4f78d92922632516769d3f2ce055324.png",
+    "[\u7EA2\u5FC3]": "https://pic2.zhimg.com/v2-9ab384e3947547851cb45765e6fc1ea8.png",
+    "[\u67E0\u6AAC]": "https://pic4.zhimg.com/v2-a8f46a21217d58d2b4cdabc4568fde15.png",
+    "[\u62DC\u6258]": "https://pic2.zhimg.com/v2-3e36d546a9454c8964fbc218f0db1ff8.png",
+    "[\u8D5E]": "https://pic1.zhimg.com/v2-c71427010ca7866f9b08c37ec20672e0.png",
+    "[\u53D1\u706B]": "https://pic1.zhimg.com/v2-d5c0ed511a09bf5ceb633387178e0d30.png",
+    "[\u4E0D\u62AC\u6760]": "https://pic4.zhimg.com/v2-395d272d5635143119b1dbc0b51e05e4.png",
+    "[\u79CD\u8349]": "https://pic2.zhimg.com/v2-cb191a92f1296e33308b2aa16f61bfb9.png",
+    "[\u62B1\u62B1]": "https://pic2.zhimg.com/v2-b2e3fa9e0b6f431bd18d4a9d5d3c6596.png",
+    "[doge]": "https://pic4.zhimg.com/v2-501ff2e1fb7cf3f9326ec5348dc8d84f.png",
+    "[666]": "https://pic3.zhimg.com/v2-35808905e85664eda2125a334fc7dff8.png",
+    "[\u95ED\u5634]": "https://pic1.zhimg.com/v2-1b6c8a81fe19f2ceda77241733aadf8b.png",
+    "[\u5403\u74DC\u4E2D]": "https://pic1.zhimg.com/v2-36ee7432e619319d858b202015a80d3f.png",
+    "[\u6253\u8138]": "https://pic4.zhimg.com/v2-bb0c68fefe47605ebc91c55b7f0a167d.png",
+    "[\u54C8\u58EB\u5947]": "https://pic1.zhimg.com/v2-ffb16dd9ff04470d4efc37130ec82542.png",
+    "[\u52A0\u6CB9]": "https://pic1.zhimg.com/v2-13d3fcb823a2d323704cd74e48260627.png",
+    "[\u7EA0\u7ED3]": "https://pic1.zhimg.com/v2-57502a494dceb07009c68de3f98f7c73.png",
+    "[\u54ED]": "https://pic2.zhimg.com/v2-5507bf46889ec156eb781f60859ae415.png",
+    "[\u6D41\u53E3\u6C34]": "https://pic2.zhimg.com/v2-43496a438dbde374d53c3e09dafde6c8.png",
+    "[\u793E\u4F1A\u4EBA]": "https://pic2.zhimg.com/v2-43496a438dbde374d53c3e09dafde6c8.png",
+    "[\u751F\u6C14\u4E86]": "https://pic2.zhimg.com/v2-76230e3ed1edcc8d3cb7047a5b78ba0e.png",
+    "[\u601D\u8003\u4E2D]": "https://pic1.zhimg.com/v2-9de57d1821502441814913e963f502c7.png",
+    "[\u9178\u4E86]": "https://pic1.zhimg.com/v2-d53a13cbc6dac54eb406b47652fc66b8.png",
+    "[\u5077\u770B]": "https://pic1.zhimg.com/v2-a31cd513ddc2b487587805d17629d570.png",
+    "[\u5934\u79C3]": "https://pic2.zhimg.com/v2-0e52bbdc84106d8a64edd043b53e8775.png",
+    "[\u5410\u8840]": "https://pic1.zhimg.com/v2-e9df774ecb65c03f359eadff6872ce02.png",
+    "[\u65FA\u67F4]": "https://pic4.zhimg.com/v2-56873671e39c80904f745a895d93d0b8.png",
+    "[\u5B66\u5230\u4E86]": "https://pic4.zhimg.com/v2-0b0cabfad4695a46347ea494034b2c9c.png",
+    "[\u7591\u95EE]": "https://pic4.zhimg.com/v2-57d961f9da6b0601c0f48686cbc848aa.png",
+    "[\u6655]": "https://pic4.zhimg.com/v2-34af8e9abc783c171bb47496a7773e89.png",
+    "[\u88C2\u5F00]": "https://pic1.zhimg.com/v2-5533319c4f5740bd45897429c1ad3553.png"
+  };
+  var ZHIHU_EMOJI_MAP = new Map(Object.entries(ZHIHU_EMOJIS));
+  var SHORTCODE_PATTERN = /\[[^\[\]\s]{1,12}\]/g;
+  function replaceZhihuEmojiShortcodes(html) {
+    if (!html.includes("[")) return html;
+    let output = "";
+    let index = 0;
+    let codeDepth = 0;
+    const tagPattern = /<[^>]*>/g;
+    for (const match of html.matchAll(tagPattern)) {
+      const start = match.index ?? 0;
+      if (start > index) {
+        const chunk = html.slice(index, start);
+        output += codeDepth === 0 ? replaceShortcodesInText(chunk) : chunk;
+      }
+      const tag = match[0];
+      if (/^<(?:code|pre)\b/i.test(tag) && !/\/>$/.test(tag)) {
+        codeDepth += 1;
+      } else if (/^<\/(?:code|pre)\b/i.test(tag)) {
+        codeDepth = Math.max(0, codeDepth - 1);
+      }
+      output += tag;
+      index = start + tag.length;
+    }
+    if (index < html.length) {
+      const tail = html.slice(index);
+      output += codeDepth === 0 ? replaceShortcodesInText(tail) : tail;
+    }
+    return output;
+  }
+  function replaceShortcodesInText(text2) {
+    if (!text2.includes("[")) return text2;
+    return text2.replace(SHORTCODE_PATTERN, (token) => {
+      const url = ZHIHU_EMOJI_MAP.get(token);
+      return url ? `<emoji target="${url}" alt="${token}" />` : token;
+    });
+  }
+
   // src/plugin.ts
   var ACCOUNT_CAPABILITIES_CAPABILITY = "flare.datasource.account-capabilities/v1";
   var SESSION_CHALLENGE_CAPABILITY = "flare.datasource.session-challenge/v1";
@@ -682,7 +806,7 @@
     const question = await fetchQuestion(id, context);
     const title = decodeEntities(text(question.title) || text(question.name)).trim() || (chinese ? "\u77E5\u4E4E\u95EE\u9898" : "Zhihu Question");
     const detailRaw = text(question.detail) || text(question.excerpt);
-    const detailHtml = detailRaw.trim() ? cleanHtml(detailRaw, true).trim() : "";
+    const detailHtml = detailRaw.trim() ? cleanHtml(detailRaw, true, { chinese }).trim() : "";
     const topics = questionTopics(question);
     const topicsHtml = topics.length ? "<p><small>" + escapeHtml((chinese ? "\u8BDD\u9898\uFF1A" : "Topics: ") + topics.join(" \xB7 ")) + "</small></p>" : "";
     const bodyHtml = [topicsHtml, detailHtml && detailHtml !== " " ? detailHtml : ""].filter(Boolean).join("\n");
@@ -1182,7 +1306,7 @@
       const fullMeta = [...stats, askerByline].filter(Boolean).join(" \xB7 ");
       const topics = questionTopics(target);
       const topicsHtml = topics.length ? "<p><small>" + escapeHtml((chinese ? "\u8BDD\u9898\uFF1A" : "Topics: ") + topics.join(" \xB7 ")) + "</small></p>" : "";
-      const detailHtml = detail.trim() ? cleanHtml(detail, true).trim() : "";
+      const detailHtml = detail.trim() ? cleanHtml(detail, true, { chinese }).trim() : "";
       content = [
         "<h2><b>" + escapeHtml(title) + "</b></h2>",
         fullMeta ? "<p><small>" + escapeHtml(fullMeta) + "</small></p>" : "",
@@ -1330,7 +1454,7 @@
   function mapArticleDetail(ref, root, key, context, includeQuestionLink = true) {
     const chinese = context.locale.toLowerCase().startsWith("zh");
     const title = ref.kind === "answer" ? decodeEntities(text(asObject(root.question)?.title)).trim() || (chinese ? "\u77E5\u4E4E\u56DE\u7B54" : "Zhihu Answer") : decodeEntities(text(root.title)).trim() || (chinese ? "\u77E5\u4E4E\u6587\u7AE0" : "Zhihu Article");
-    const content = cleanHtml(text(root.content) || text(root.excerpt), true);
+    const content = cleanHtml(text(root.content) || text(root.excerpt), true, { chinese });
     const coverUrl = normalizeMediaUrl(text(root.image_url));
     const coverInBody = coverUrl !== void 0 && content.includes('<img src="' + escapeAttribute(coverUrl) + '"');
     const questionId = ref.kind === "answer" ? answerQuestionId(root) : void 0;
@@ -1354,8 +1478,9 @@
     };
   }
   function mapPinDetail(pin, key, id, context) {
+    const chinese = context.locale.toLowerCase().startsWith("zh");
     const html = text(pin.content_html).trim();
-    const main = html ? cleanHtml(html, true).trim() : "";
+    const main = html ? cleanHtml(html, true, { chinese }).trim() : "";
     const parts = main ? [main] : [];
     const images = /* @__PURE__ */ new Set();
     const links = /* @__PURE__ */ new Set();
@@ -1363,7 +1488,7 @@
       const item = asObject(value);
       if (!item) continue;
       if (!main && item.type === "text") {
-        const body = cleanHtml(text(item.content), true).trim();
+        const body = cleanHtml(text(item.content), true, { chinese }).trim();
         if (body) parts.push(body);
       }
       for (const image of pinImages(item)) {
@@ -1394,10 +1519,12 @@
   function extractCommentImages(rawHtml, id) {
     const media = [];
     const seen = /* @__PURE__ */ new Set();
-    for (const [tag] of rawHtml.matchAll(/<a\b[^>]*>/gi)) {
+    for (const [tag] of rawHtml.matchAll(/<(?:a|img)\b[^>]*>/gi)) {
       const cls = attribute(tag, "class");
-      if (!/\bcomment_(?:img|gif)\b/i.test(cls)) continue;
-      const raw = attribute(tag, "data-original") || attribute(tag, "href");
+      const isAnchorMedia = /^<a\b/i.test(tag) && /\bcomment_(?:img|gif|sticker)\b/i.test(cls);
+      const isStickerImg = /^<img\b/i.test(tag) && /\bcomment_sticker\b/i.test(cls);
+      if (!isAnchorMedia && !isStickerImg) continue;
+      const raw = isAnchorMedia ? attribute(tag, "data-original") || attribute(tag, "href") : attribute(tag, "data-original") || attribute(tag, "data-actualsrc") || attribute(tag, "src");
       const url = normalizeMediaUrl(raw);
       if (!url || seen.has(url)) continue;
       seen.add(url);
@@ -1444,9 +1571,9 @@
     const replyTo = text((asObject(replyAuthor?.member) ?? replyAuthor)?.name).trim();
     const rawContent = text(comment.content);
     const media = extractCommentImages(rawContent, id);
-    const strippedContent = media ? rawContent.replace(/<a\b[^>]*class=["'][^"']*\bcomment_(?:img|gif)\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, "") : rawContent;
-    const body = cleanHtml(strippedContent);
+    const strippedContent = media ? rawContent.replace(/<a\b[^>]*class=["'][^"']*\bcomment_(?:img|gif|sticker)\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, "").replace(/<img\b[^>]*class=["'][^"']*\bcomment_sticker\b[^"']*["'][^>]*>/gi, "") : rawContent;
     const chinese = context.locale.toLowerCase().startsWith("zh");
+    const body = cleanHtml(strippedContent, false, { chinese });
     const prefix = !compactPreview && replyTo ? chinese ? "<p>\u56DE\u590D @" + escapeHtml(replyTo) + "\uFF1A</p>" : "<p>Reply to @" + escapeHtml(replyTo) + ":</p>" : "";
     const mainHtml = (prefix + body).trim() || " ";
     const url = ref.kind === "answer" ? "https://www.zhihu.com/answer/" + encodeURIComponent(ref.id) : ref.kind === "pin" ? ZHIHU_ORIGIN + "/pin/" + ref.id : "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(ref.id);
@@ -1846,18 +1973,24 @@
   }
   function titleAndBody(title, body) {
     const parts = [];
-    if (title) parts.push("<b>" + escapeHtml(title) + "</b>");
+    if (title) parts.push("<b>" + replaceZhihuEmojiShortcodes(escapeHtml(title)) + "</b>");
     if (body && body !== title) {
       const paragraphs = body.split(/\n+/).map((line) => line.trim()).filter(Boolean);
       const characters = Array.from(paragraphs.slice(0, 2).join("\n"));
       const clipped = paragraphs.length > 2 || characters.length > PREVIEW_LENGTH;
       const preview = characters.slice(0, PREVIEW_LENGTH).join("").trimEnd();
-      parts.push(escapeHtml(clipped ? preview.replace(/[.。…]+$/, "") + "\u2026" : preview).replace(/\n/g, "<br/>"));
+      parts.push(replaceZhihuEmojiShortcodes(
+        escapeHtml(clipped ? preview.replace(/[.。…]+$/, "") + "\u2026" : preview).replace(/\n/g, "<br/>")
+      ));
     }
     return parts.join("<br/>") || " ";
   }
   function previewText(value) {
-    return decodeEntities(value.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<br\s*\/?\s*>|<\/(?:p|div|li|blockquote|h[1-6])>/gi, "\n").replace(/<[^>]*>/g, "")).split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
+    return decodeEntities(value.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<img\b[^>]*>/gi, (tag) => {
+      if (!isInlineIcon(tag)) return "";
+      const alt = attribute(tag, "alt").trim();
+      return alt ? escapeHtml(decodeEntities(alt)) : "";
+    }).replace(/<br\s*\/?\s*>|<\/(?:p|div|li|blockquote|h[1-6]|tr)>/gi, "\n").replace(/<[^>]*>/g, "")).split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
   }
   function pinExcerpt(target) {
     const parts = [];
@@ -1922,8 +2055,198 @@
     const url = normalizeMediaUrl(value || "");
     return url ? [{ id, type: "image", url }] : void 0;
   }
-  function cleanHtml(value, blockImages = false) {
+  var SUPERSCRIPT_MAP = {
+    "0": "\u2070",
+    "1": "\xB9",
+    "2": "\xB2",
+    "3": "\xB3",
+    "4": "\u2074",
+    "5": "\u2075",
+    "6": "\u2076",
+    "7": "\u2077",
+    "8": "\u2078",
+    "9": "\u2079",
+    "+": "\u207A",
+    "-": "\u207B",
+    "(": "\u207D",
+    ")": "\u207E"
+  };
+  var SUBSCRIPT_MAP = {
+    "0": "\u2080",
+    "1": "\u2081",
+    "2": "\u2082",
+    "3": "\u2083",
+    "4": "\u2084",
+    "5": "\u2085",
+    "6": "\u2086",
+    "7": "\u2087",
+    "8": "\u2088",
+    "9": "\u2089",
+    "+": "\u208A",
+    "-": "\u208B",
+    "(": "\u208D",
+    ")": "\u208E"
+  };
+  function mapUnicodeScript(raw, table) {
+    const textValue = decodeEntities(raw).trim();
+    if (!textValue) return void 0;
+    let result = "";
+    for (const ch of textValue) {
+      const mapped = table[ch];
+      if (!mapped) return void 0;
+      result += mapped;
+    }
+    return result;
+  }
+  function extractMathTex(tag, fallback = "") {
+    const dataTex = decodeEntities(attribute(tag, "data-tex")).trim();
+    if (dataTex) return dataTex;
+    const alt = decodeEntities(attribute(tag, "alt")).trim();
+    if (alt) return alt;
+    const src = decodeEntities(attribute(tag, "src")).trim();
+    const queryTex = /[?&]tex=([^&#]+)/i.exec(src)?.[1];
+    if (queryTex) {
+      try {
+        return decodeURIComponent(queryTex).trim();
+      } catch {
+      }
+    }
+    return stripTags(fallback).trim();
+  }
+  function formatCodeBlock(innerHtml) {
+    const plain = decodeEntities(
+      innerHtml.replace(/<br\s*\/?\s*>/gi, "\n").replace(/<[^>]*>/g, "")
+    ).replace(/\r\n?/g, "\n").replace(/^\n/, "").replace(/\n$/, "");
+    if (!plain.trim()) return "";
+    const formatted = plain.split("\n").map((line) => escapeHtml(line.replace(/\t/g, "  ")).replace(/^ +/, (spaces) => "&nbsp;".repeat(spaces.length))).join("<br/>");
+    return "<blockquote><code>" + formatted + "</code></blockquote>";
+  }
+  function convertOrderedLists(html) {
+    const innerOl = /<ol\b([^>]*)>((?:(?!<ol\b|<\/ol>)[\s\S])*)<\/ol>/gi;
+    let current = html;
+    for (let pass = 0; pass < 16; pass += 1) {
+      let changed = false;
+      current = current.replace(innerOl, (_match, attrs, body) => {
+        changed = true;
+        const startAttr = Number.parseInt(attribute(attrs, "start"), 10);
+        let index = Number.isInteger(startAttr) && startAttr > 0 ? startAttr : 1;
+        const isReferenceList = /\bReferenceList\b/i.test(attribute(attrs, "class"));
+        const items = [];
+        for (const itemMatch of body.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
+          let content = itemMatch[1].trim();
+          if (isReferenceList) {
+            content = content.replace(/<a\b[^>]*href\s*=\s*(?:"[^"]*#[^"]*"|'[^']*#[^']*')[^>]*>\s*(?:\^|↑|↩)\s*<\/a>/gi, "").trim();
+          }
+          content = content.replace(/^<p\b[^>]*>([\s\S]*?)<\/p>$/i, "$1").trim();
+          if (!content) continue;
+          const line = index + ". " + content;
+          items.push(isReferenceList ? "<p><small>" + line + "</small></p>" : "<p>" + line + "</p>");
+          index += 1;
+        }
+        if (!items.length) return "";
+        return isReferenceList ? "<blockquote>" + items.join("") + "</blockquote>" : items.join("");
+      });
+      if (!changed) break;
+    }
+    return current;
+  }
+  function convertTables(html) {
+    return html.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_match, tableBody) => {
+      const rows = [];
+      for (const rowMatch of tableBody.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+        const cells = [];
+        for (const cellMatch of rowMatch[1].matchAll(/<(th|td)\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+          const content = cellMatch[2].replace(/<\/(?:p|div)>/gi, " ").replace(/<(?:p|div)\b[^>]*>/gi, "").replace(/\s+/g, " ").trim();
+          cells.push({ header: cellMatch[1].toLowerCase() === "th", content });
+        }
+        if (!cells.length || cells.every((cell) => !cell.content)) continue;
+        const line = cells.map((cell) => cell.content || "-").join(" | ");
+        const isHeaderRow = cells.every((cell) => cell.header);
+        rows.push(isHeaderRow ? "<p><b>" + line + "</b></p>" : "<p>" + line + "</p>");
+      }
+      return rows.length ? "<blockquote>" + rows.join("") + "</blockquote>" : "";
+    });
+  }
+  function cleanHtml(value, blockImages = false, options = {}) {
+    const chinese = options.chinese ?? true;
     let html = value.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "").replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "").replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "").replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, "");
+    const protectedBlocks = [];
+    const stashProtected = (markup) => {
+      const token = "\0ZHIHU_PROTECTED_" + protectedBlocks.length + "\0";
+      protectedBlocks.push(markup);
+      return token;
+    };
+    html = html.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_match, inner) => {
+      const formatted = formatCodeBlock(inner);
+      return formatted ? stashProtected(formatted) : "";
+    });
+    html = html.replace(
+      /<span\b([^>]*\bclass\s*=\s*(?:"[^"]*\bztext-math\b[^"]*"|'[^']*\bztext-math\b[^']*')[^>]*)>([\s\S]*?)<\/span>/gi,
+      (_match, attrs, inner) => {
+        const tex = extractMathTex("<span " + attrs + ">", inner);
+        if (!tex) return "";
+        const isBlock = attribute(attrs, "data-eeimg") === "2";
+        const markup = isBlock ? "<blockquote><code>" + escapeHtml(tex) + "</code></blockquote>" : "<code>" + escapeHtml(tex) + "</code>";
+        return stashProtected(markup);
+      }
+    );
+    html = html.replace(/<img\b[^>]*\beeimg\s*=\s*(?:"(\w+)"|'(\w+)'|(\w+))[^>]*>/gi, (tag, d, s, u) => {
+      const tex = extractMathTex(tag);
+      if (!tex) return "";
+      const isBlock = (d ?? s ?? u) === "2";
+      const markup = isBlock ? "<blockquote><code>" + escapeHtml(tex) + "</code></blockquote>" : "<code>" + escapeHtml(tex) + "</code>";
+      return stashProtected(markup);
+    });
+    const references = [];
+    const seenReferences = /* @__PURE__ */ new Set();
+    const hasNativeReferenceList = /\bReferenceList\b/i.test(html);
+    html = html.replace(/<sup\b([^>]*)>([\s\S]*?)<\/sup>/gi, (_match, attrs, inner) => {
+      const draftType = attribute(attrs, "data-draft-type").toLowerCase();
+      const rawNumero = decodeEntities(attribute(attrs, "data-numero")).trim();
+      const rawText = decodeEntities(attribute(attrs, "data-text")).trim();
+      const rawUrl = attribute(attrs, "data-url");
+      if (draftType === "reference" || rawNumero || rawText || rawUrl) {
+        const fallbackNum = /\d+/.exec(stripTags(inner))?.[0] || String(references.length + 1);
+        const numero = rawNumero || fallbackNum;
+        const innerHref = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(inner);
+        const url = sanitizeZhihuHref(rawUrl) ?? sanitizeZhihuHref(innerHref?.[1] ?? innerHref?.[2] ?? "");
+        if (rawText || url) {
+          const dedupeKey = numero + "|" + rawText + "|" + (url ?? "");
+          if (!seenReferences.has(dedupeKey)) {
+            seenReferences.add(dedupeKey);
+            references.push({ numero, text: rawText, url });
+          }
+        }
+        const badge = "[" + escapeHtml(numero) + "]";
+        return url ? '<small><a href="' + escapeAttribute(url) + '">' + badge + "</a></small>" : "<small>" + badge + "</small>";
+      }
+      if (!/<[^>]*>/.test(inner)) {
+        const unicode = mapUnicodeScript(inner, SUPERSCRIPT_MAP);
+        if (unicode) return unicode;
+      }
+      const trimmed = inner.trim();
+      return trimmed ? "<small>" + trimmed + "</small>" : "";
+    });
+    html = html.replace(/<sub\b[^>]*>([\s\S]*?)<\/sub>/gi, (_match, inner) => {
+      if (!/<[^>]*>/.test(inner)) {
+        const unicode = mapUnicodeScript(inner, SUBSCRIPT_MAP);
+        if (unicode) return unicode;
+      }
+      const trimmed = inner.trim();
+      return trimmed ? "<small>" + trimmed + "</small>" : "";
+    });
+    html = html.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (original, attrs, inner) => {
+      const isLinkCard = attribute(attrs, "data-draft-type").toLowerCase() === "link-card" || /\blink-card\b/i.test(attribute(attrs, "class"));
+      if (!isLinkCard) return original;
+      const url = sanitizeZhihuHref(attribute(attrs, "href"));
+      const label = stripTags(inner).trim() || decodeEntities(attribute(attrs, "data-text")).trim() || url || "";
+      if (!url) return label ? escapeHtml(label) : "";
+      const anchor = '<a href="' + escapeAttribute(url) + '">' + escapeHtml(label || url) + "</a>";
+      return blockImages ? "<blockquote><p>" + anchor + "</p></blockquote>" : anchor;
+    });
+    html = convertOrderedLists(html);
+    html = convertTables(html);
+    html = html.replace(/<hr\b[^>]*\/?>/gi, "<center><small>\u2014\u2014\u2014</small></center>");
     const imageMarkup = blockImages ? /<\/?figure\b[^>]*>|<img\b[^>]*>/gi : /<img\b[^>]*>/gi;
     let figureDepth = 0;
     html = html.replace(imageMarkup, (tag) => {
@@ -1958,6 +2281,24 @@
         return url ? ' href="' + escapeAttribute(url) + '"' : "";
       }
     );
+    html = replaceZhihuEmojiShortcodes(html);
+    if (blockImages && references.length > 0 && !hasNativeReferenceList) {
+      const heading = chinese ? "\u53C2\u8003" : "References";
+      const refLines = references.map((item) => {
+        const prefix = escapeHtml(item.numero) + ". ";
+        if (item.url && item.text) {
+          return "<p><small>" + prefix + '<a href="' + escapeAttribute(item.url) + '">' + escapeHtml(item.text) + "</a></small></p>";
+        }
+        if (item.url) {
+          return "<p><small>" + prefix + '<a href="' + escapeAttribute(item.url) + '">' + escapeHtml(item.url) + "</a></small></p>";
+        }
+        return "<p><small>" + prefix + escapeHtml(item.text) + "</small></p>";
+      });
+      html += "<center><small>\u2014\u2014\u2014</small></center><p><b>" + heading + "</b></p><blockquote>" + refLines.join("") + "</blockquote>";
+    }
+    for (let index = 0; index < protectedBlocks.length; index += 1) {
+      html = html.replace("\0ZHIHU_PROTECTED_" + index + "\0", () => protectedBlocks[index]);
+    }
     return html.trim() || " ";
   }
   function sanitizeZhihuHref(raw) {
@@ -1977,7 +2318,7 @@
     return normalizeLinkUrl(url);
   }
   function isInlineIcon(tag) {
-    return /(?:^|[\s_-])(?:emoji|emoticon)(?:$|[\s_-])/i.test(attribute(tag, "class"));
+    return /(?:^|[\s_-])(?:emoji|emoticon|sticker)(?:$|[\s_-])/i.test(attribute(tag, "class")) || Boolean(attribute(tag, "eeimg"));
   }
   function attribute(tag, name) {
     const pattern = new RegExp("(?:^|\\s)" + name + `\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
@@ -1996,7 +2337,16 @@
     return normalizeMediaUrl(value);
   }
   function stripTags(value) {
-    return decodeEntities(value.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ");
+    return decodeEntities(
+      value.replace(/<emoji\b[^>]*>/gi, (tag) => {
+        const alt = attribute(tag, "alt").trim();
+        return alt ? " " + alt + " " : " ";
+      }).replace(/<img\b[^>]*>/gi, (tag) => {
+        if (!isInlineIcon(tag)) return " ";
+        const alt = attribute(tag, "alt").trim();
+        return alt ? " " + alt + " " : " ";
+      }).replace(/<[^>]*>/g, " ")
+    ).replace(/\s+/g, " ");
   }
   function zhihuSourceLanguages(...parts) {
     const prose = parts.map((part) => part.replace(/(?:https?:\/\/|www\.)\S+/gi, ""));

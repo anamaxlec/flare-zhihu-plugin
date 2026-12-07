@@ -1,3 +1,5 @@
+import { replaceZhihuEmojiShortcodes } from "./zhihu-emojis";
+
 const ACCOUNT_CAPABILITIES_CAPABILITY = "flare.datasource.account-capabilities/v1";
 const SESSION_CHALLENGE_CAPABILITY = "flare.datasource.session-challenge/v1";
 const TIMELINE_CAPABILITY = "flare.datasource.timeline/v1";
@@ -804,7 +806,7 @@ async function loadQuestionArticle(
   const title = decodeEntities(text(question.title) || text(question.name)).trim() ||
     (chinese ? "知乎问题" : "Zhihu Question");
   const detailRaw = text(question.detail) || text(question.excerpt);
-  const detailHtml = detailRaw.trim() ? cleanHtml(detailRaw, true).trim() : "";
+  const detailHtml = detailRaw.trim() ? cleanHtml(detailRaw, true, { chinese }).trim() : "";
   const topics = questionTopics(question);
   const topicsHtml = topics.length
     ? "<p><small>" + escapeHtml((chinese ? "话题：" : "Topics: ") + topics.join(" · ")) + "</small></p>"
@@ -1472,7 +1474,7 @@ function mapQuestionPreview(
     const topicsHtml = topics.length
       ? "<p><small>" + escapeHtml((chinese ? "话题：" : "Topics: ") + topics.join(" · ")) + "</small></p>"
       : "";
-    const detailHtml = detail.trim() ? cleanHtml(detail, true).trim() : "";
+    const detailHtml = detail.trim() ? cleanHtml(detail, true, { chinese }).trim() : "";
     content = [
       "<h2><b>" + escapeHtml(title) + "</b></h2>",
       fullMeta ? "<p><small>" + escapeHtml(fullMeta) + "</small></p>" : "",
@@ -1666,7 +1668,7 @@ function mapArticleDetail(
     ref.kind === "answer"
       ? decodeEntities(text(asObject(root.question)?.title)).trim() || (chinese ? "知乎回答" : "Zhihu Answer")
       : decodeEntities(text(root.title)).trim() || (chinese ? "知乎文章" : "Zhihu Article");
-  const content = cleanHtml(text(root.content) || text(root.excerpt), true);
+  const content = cleanHtml(text(root.content) || text(root.excerpt), true, { chinese });
   const coverUrl = normalizeMediaUrl(text(root.image_url));
   const coverInBody = coverUrl !== undefined &&
     content.includes('<img src="' + escapeAttribute(coverUrl) + '"');
@@ -1709,8 +1711,9 @@ function mapPinDetail(
   id: string,
   context: PluginInvocationContextV1,
 ): ArticleV1 {
+  const chinese = context.locale.toLowerCase().startsWith("zh");
   const html = text(pin.content_html).trim();
-  const main = html ? cleanHtml(html, true).trim() : "";
+  const main = html ? cleanHtml(html, true, { chinese }).trim() : "";
   const parts = main ? [main] : [];
   const images = new Set<string>();
   const links = new Set<string>();
@@ -1718,7 +1721,7 @@ function mapPinDetail(
     const item = asObject(value);
     if (!item) continue;
     if (!main && item.type === "text") {
-      const body = cleanHtml(text(item.content), true).trim();
+      const body = cleanHtml(text(item.content), true, { chinese }).trim();
       if (body) parts.push(body);
     }
     for (const image of pinImages(item)) {
@@ -1750,10 +1753,14 @@ function mapPinDetail(
 function extractCommentImages(rawHtml: string, id: string): MediaV1[] | undefined {
   const media: MediaV1[] = [];
   const seen = new Set<string>();
-  for (const [tag] of rawHtml.matchAll(/<a\b[^>]*>/gi)) {
+  for (const [tag] of rawHtml.matchAll(/<(?:a|img)\b[^>]*>/gi)) {
     const cls = attribute(tag, "class");
-    if (!/\bcomment_(?:img|gif)\b/i.test(cls)) continue;
-    const raw = attribute(tag, "data-original") || attribute(tag, "href");
+    const isAnchorMedia = /^<a\b/i.test(tag) && /\bcomment_(?:img|gif|sticker)\b/i.test(cls);
+    const isStickerImg = /^<img\b/i.test(tag) && /\bcomment_sticker\b/i.test(cls);
+    if (!isAnchorMedia && !isStickerImg) continue;
+    const raw = isAnchorMedia
+      ? (attribute(tag, "data-original") || attribute(tag, "href"))
+      : (attribute(tag, "data-original") || attribute(tag, "data-actualsrc") || attribute(tag, "src"));
     const url = normalizeMediaUrl(raw);
     if (!url || seen.has(url)) continue;
     seen.add(url);
@@ -1817,10 +1824,12 @@ function mapComment(
   const rawContent = text(comment.content);
   const media = extractCommentImages(rawContent, id);
   const strippedContent = media
-    ? rawContent.replace(/<a\b[^>]*class=["'][^"']*\bcomment_(?:img|gif)\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, "")
+    ? rawContent
+      .replace(/<a\b[^>]*class=["'][^"']*\bcomment_(?:img|gif|sticker)\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, "")
+      .replace(/<img\b[^>]*class=["'][^"']*\bcomment_sticker\b[^"']*["'][^>]*>/gi, "")
     : rawContent;
-  const body = cleanHtml(strippedContent);
   const chinese = context.locale.toLowerCase().startsWith("zh");
+  const body = cleanHtml(strippedContent, false, { chinese });
   const prefix = !compactPreview && replyTo
     ? (chinese ? "<p>回复 @" + escapeHtml(replyTo) + "：</p>" : "<p>Reply to @" + escapeHtml(replyTo) + ":</p>")
     : "";
@@ -2312,13 +2321,15 @@ function clampLimit(value: number): number {
 
 function titleAndBody(title: string, body: string): string {
   const parts: string[] = [];
-  if (title) parts.push("<b>" + escapeHtml(title) + "</b>");
+  if (title) parts.push("<b>" + replaceZhihuEmojiShortcodes(escapeHtml(title)) + "</b>");
   if (body && body !== title) {
     const paragraphs = body.split(/\n+/).map((line) => line.trim()).filter(Boolean);
     const characters = Array.from(paragraphs.slice(0, 2).join("\n"));
     const clipped = paragraphs.length > 2 || characters.length > PREVIEW_LENGTH;
     const preview = characters.slice(0, PREVIEW_LENGTH).join("").trimEnd();
-    parts.push(escapeHtml(clipped ? preview.replace(/[.。…]+$/, "") + "…" : preview).replace(/\n/g, "<br/>"));
+    parts.push(replaceZhihuEmojiShortcodes(
+      escapeHtml(clipped ? preview.replace(/[.。…]+$/, "") + "…" : preview).replace(/\n/g, "<br/>"),
+    ));
   }
   return parts.join("<br/>") || " ";
 }
@@ -2326,7 +2337,12 @@ function titleAndBody(title: string, body: string): string {
 function previewText(value: string): string {
   return decodeEntities(value
     .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/<br\s*\/?\s*>|<\/(?:p|div|li|blockquote|h[1-6])>/gi, "\n")
+    .replace(/<img\b[^>]*>/gi, (tag) => {
+      if (!isInlineIcon(tag)) return "";
+      const alt = attribute(tag, "alt").trim();
+      return alt ? escapeHtml(decodeEntities(alt)) : "";
+    })
+    .replace(/<br\s*\/?\s*>|<\/(?:p|div|li|blockquote|h[1-6]|tr)>/gi, "\n")
     .replace(/<[^>]*>/g, ""))
     .split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
 }
@@ -2404,12 +2420,224 @@ function imageMedia(
   return url ? [{ id, type: "image", url }] : undefined;
 }
 
-function cleanHtml(value: string, blockImages = false): string {
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  "0": "\u2070", "1": "\u00b9", "2": "\u00b2", "3": "\u00b3", "4": "\u2074",
+  "5": "\u2075", "6": "\u2076", "7": "\u2077", "8": "\u2078", "9": "\u2079",
+  "+": "\u207a", "-": "\u207b", "(": "\u207d", ")": "\u207e",
+};
+const SUBSCRIPT_MAP: Record<string, string> = {
+  "0": "\u2080", "1": "\u2081", "2": "\u2082", "3": "\u2083", "4": "\u2084",
+  "5": "\u2085", "6": "\u2086", "7": "\u2087", "8": "\u2088", "9": "\u2089",
+  "+": "\u208a", "-": "\u208b", "(": "\u208d", ")": "\u208e",
+};
+
+type FootnoteReference = { numero: string; text: string; url?: string };
+
+function mapUnicodeScript(raw: string, table: Record<string, string>): string | undefined {
+  const textValue = decodeEntities(raw).trim();
+  if (!textValue) return undefined;
+  let result = "";
+  for (const ch of textValue) {
+    const mapped = table[ch];
+    if (!mapped) return undefined;
+    result += mapped;
+  }
+  return result;
+}
+
+function extractMathTex(tag: string, fallback = ""): string {
+  const dataTex = decodeEntities(attribute(tag, "data-tex")).trim();
+  if (dataTex) return dataTex;
+  const alt = decodeEntities(attribute(tag, "alt")).trim();
+  if (alt) return alt;
+  const src = decodeEntities(attribute(tag, "src")).trim();
+  const queryTex = /[?&]tex=([^&#]+)/i.exec(src)?.[1];
+  if (queryTex) {
+    try {
+      return decodeURIComponent(queryTex).trim();
+    } catch {
+      // Ignore malformed equation query parameter.
+    }
+  }
+  return stripTags(fallback).trim();
+}
+
+function formatCodeBlock(innerHtml: string): string {
+  const plain = decodeEntities(
+    innerHtml
+      .replace(/<br\s*\/?\s*>/gi, "\n")
+      .replace(/<[^>]*>/g, ""),
+  )
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\n/, "")
+    .replace(/\n$/, "");
+  if (!plain.trim()) return "";
+  const formatted = plain
+    .split("\n")
+    .map((line) => escapeHtml(line.replace(/\t/g, "  ")).replace(/^ +/, (spaces) => "&nbsp;".repeat(spaces.length)))
+    .join("<br/>");
+  return "<blockquote><code>" + formatted + "</code></blockquote>";
+}
+
+function convertOrderedLists(html: string): string {
+  const innerOl = /<ol\b([^>]*)>((?:(?!<ol\b|<\/ol>)[\s\S])*)<\/ol>/gi;
+  let current = html;
+  for (let pass = 0; pass < 16; pass += 1) {
+    let changed = false;
+    current = current.replace(innerOl, (_match, attrs: string, body: string) => {
+      changed = true;
+      const startAttr = Number.parseInt(attribute(attrs, "start"), 10);
+      let index = Number.isInteger(startAttr) && startAttr > 0 ? startAttr : 1;
+      const isReferenceList = /\bReferenceList\b/i.test(attribute(attrs, "class"));
+      const items: string[] = [];
+      for (const itemMatch of body.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
+        let content = itemMatch[1].trim();
+        if (isReferenceList) {
+          content = content.replace(/<a\b[^>]*href\s*=\s*(?:"[^"]*#[^"]*"|'[^']*#[^']*')[^>]*>\s*(?:\^|↑|↩)\s*<\/a>/gi, "").trim();
+        }
+        content = content.replace(/^<p\b[^>]*>([\s\S]*?)<\/p>$/i, "$1").trim();
+        if (!content) continue;
+        const line = index + ". " + content;
+        items.push(isReferenceList ? "<p><small>" + line + "</small></p>" : "<p>" + line + "</p>");
+        index += 1;
+      }
+      if (!items.length) return "";
+      return isReferenceList ? "<blockquote>" + items.join("") + "</blockquote>" : items.join("");
+    });
+    if (!changed) break;
+  }
+  return current;
+}
+
+function convertTables(html: string): string {
+  return html.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_match, tableBody: string) => {
+    const rows: string[] = [];
+    for (const rowMatch of tableBody.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+      const cells: { header: boolean; content: string }[] = [];
+      for (const cellMatch of rowMatch[1].matchAll(/<(th|td)\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+        const content = cellMatch[2]
+          .replace(/<\/(?:p|div)>/gi, " ")
+          .replace(/<(?:p|div)\b[^>]*>/gi, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        cells.push({ header: cellMatch[1].toLowerCase() === "th", content });
+      }
+      if (!cells.length || cells.every((cell) => !cell.content)) continue;
+      const line = cells.map((cell) => cell.content || "-").join(" | ");
+      const isHeaderRow = cells.every((cell) => cell.header);
+      rows.push(isHeaderRow ? "<p><b>" + line + "</b></p>" : "<p>" + line + "</p>");
+    }
+    return rows.length ? "<blockquote>" + rows.join("") + "</blockquote>" : "";
+  });
+}
+
+function cleanHtml(
+  value: string,
+  blockImages = false,
+  options: { chinese?: boolean } = {},
+): string {
+  const chinese = options.chinese ?? true;
   let html = value
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
     .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "")
     .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, "");
+
+  // Protect formatted code blocks and math formulas from inline emoji/script rewrites.
+  const protectedBlocks: string[] = [];
+  const stashProtected = (markup: string): string => {
+    const token = "\u0000ZHIHU_PROTECTED_" + protectedBlocks.length + "\u0000";
+    protectedBlocks.push(markup);
+    return token;
+  };
+
+  html = html.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_match, inner: string) => {
+    const formatted = formatCodeBlock(inner);
+    return formatted ? stashProtected(formatted) : "";
+  });
+
+  html = html.replace(
+    /<span\b([^>]*\bclass\s*=\s*(?:"[^"]*\bztext-math\b[^"]*"|'[^']*\bztext-math\b[^']*')[^>]*)>([\s\S]*?)<\/span>/gi,
+    (_match, attrs: string, inner: string) => {
+      const tex = extractMathTex("<span " + attrs + ">", inner);
+      if (!tex) return "";
+      const isBlock = attribute(attrs, "data-eeimg") === "2";
+      const markup = isBlock
+        ? "<blockquote><code>" + escapeHtml(tex) + "</code></blockquote>"
+        : "<code>" + escapeHtml(tex) + "</code>";
+      return stashProtected(markup);
+    },
+  );
+
+  html = html.replace(/<img\b[^>]*\beeimg\s*=\s*(?:"(\w+)"|'(\w+)'|(\w+))[^>]*>/gi, (tag, d?: string, s?: string, u?: string) => {
+    const tex = extractMathTex(tag);
+    if (!tex) return "";
+    const isBlock = (d ?? s ?? u) === "2";
+    const markup = isBlock
+      ? "<blockquote><code>" + escapeHtml(tex) + "</code></blockquote>"
+      : "<code>" + escapeHtml(tex) + "</code>";
+    return stashProtected(markup);
+  });
+
+  // Convert Zhihu reference footnotes and ordinary superscripts/subscripts.
+  const references: FootnoteReference[] = [];
+  const seenReferences = new Set<string>();
+  const hasNativeReferenceList = /\bReferenceList\b/i.test(html);
+  html = html.replace(/<sup\b([^>]*)>([\s\S]*?)<\/sup>/gi, (_match, attrs: string, inner: string) => {
+    const draftType = attribute(attrs, "data-draft-type").toLowerCase();
+    const rawNumero = decodeEntities(attribute(attrs, "data-numero")).trim();
+    const rawText = decodeEntities(attribute(attrs, "data-text")).trim();
+    const rawUrl = attribute(attrs, "data-url");
+    if (draftType === "reference" || rawNumero || rawText || rawUrl) {
+      const fallbackNum = /\d+/.exec(stripTags(inner))?.[0] || String(references.length + 1);
+      const numero = rawNumero || fallbackNum;
+      const innerHref = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(inner);
+      const url = sanitizeZhihuHref(rawUrl) ?? sanitizeZhihuHref(innerHref?.[1] ?? innerHref?.[2] ?? "");
+      if (rawText || url) {
+        const dedupeKey = numero + "|" + rawText + "|" + (url ?? "");
+        if (!seenReferences.has(dedupeKey)) {
+          seenReferences.add(dedupeKey);
+          references.push({ numero, text: rawText, url });
+        }
+      }
+      const badge = "[" + escapeHtml(numero) + "]";
+      return url
+        ? '<small><a href="' + escapeAttribute(url) + '">' + badge + "</a></small>"
+        : "<small>" + badge + "</small>";
+    }
+    if (!/<[^>]*>/.test(inner)) {
+      const unicode = mapUnicodeScript(inner, SUPERSCRIPT_MAP);
+      if (unicode) return unicode;
+    }
+    const trimmed = inner.trim();
+    return trimmed ? "<small>" + trimmed + "</small>" : "";
+  });
+
+  html = html.replace(/<sub\b[^>]*>([\s\S]*?)<\/sub>/gi, (_match, inner: string) => {
+    if (!/<[^>]*>/.test(inner)) {
+      const unicode = mapUnicodeScript(inner, SUBSCRIPT_MAP);
+      if (unicode) return unicode;
+    }
+    const trimmed = inner.trim();
+    return trimmed ? "<small>" + trimmed + "</small>" : "";
+  });
+
+  // Convert Zhihu link cards so empty/card anchors always show a readable link.
+  html = html.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (original, attrs: string, inner: string) => {
+    const isLinkCard = attribute(attrs, "data-draft-type").toLowerCase() === "link-card" ||
+      /\blink-card\b/i.test(attribute(attrs, "class"));
+    if (!isLinkCard) return original;
+    const url = sanitizeZhihuHref(attribute(attrs, "href"));
+    const label = stripTags(inner).trim() || decodeEntities(attribute(attrs, "data-text")).trim() || url || "";
+    if (!url) return label ? escapeHtml(label) : "";
+    const anchor = '<a href="' + escapeAttribute(url) + '">' + escapeHtml(label || url) + "</a>";
+    return blockImages ? "<blockquote><p>" + anchor + "</p></blockquote>" : anchor;
+  });
+
+  html = convertOrderedLists(html);
+  html = convertTables(html);
+  html = html.replace(/<hr\b[^>]*\/?>/gi, "<center><small>———</small></center>");
+
   // Flare uses figure elements to distinguish article images from inline icons.
   const imageMarkup = blockImages ? /<\/?figure\b[^>]*>|<img\b[^>]*>/gi : /<img\b[^>]*>/gi;
   let figureDepth = 0;
@@ -2446,6 +2674,28 @@ function cleanHtml(value: string, blockImages = false): string {
       const url = sanitizeZhihuHref(doubleQuoted ?? singleQuoted ?? unquoted ?? "");
       return url ? ' href="' + escapeAttribute(url) + '"' : "";
     });
+
+  html = replaceZhihuEmojiShortcodes(html);
+
+  if (blockImages && references.length > 0 && !hasNativeReferenceList) {
+    const heading = chinese ? "参考" : "References";
+    const refLines = references.map((item) => {
+      const prefix = escapeHtml(item.numero) + ". ";
+      if (item.url && item.text) {
+        return '<p><small>' + prefix + '<a href="' + escapeAttribute(item.url) + '">' + escapeHtml(item.text) + "</a></small></p>";
+      }
+      if (item.url) {
+        return '<p><small>' + prefix + '<a href="' + escapeAttribute(item.url) + '">' + escapeHtml(item.url) + "</a></small></p>";
+      }
+      return "<p><small>" + prefix + escapeHtml(item.text) + "</small></p>";
+    });
+    html += "<center><small>———</small></center><p><b>" + heading + "</b></p><blockquote>" + refLines.join("") + "</blockquote>";
+  }
+
+  for (let index = 0; index < protectedBlocks.length; index += 1) {
+    html = html.replace("\u0000ZHIHU_PROTECTED_" + index + "\u0000", () => protectedBlocks[index]);
+  }
+
   return html.trim() || " ";
 }
 
@@ -2467,7 +2717,8 @@ function sanitizeZhihuHref(raw: string): string | undefined {
 }
 
 function isInlineIcon(tag: string): boolean {
-  return /(?:^|[\s_-])(?:emoji|emoticon)(?:$|[\s_-])/i.test(attribute(tag, "class"));
+  return /(?:^|[\s_-])(?:emoji|emoticon|sticker)(?:$|[\s_-])/i.test(attribute(tag, "class")) ||
+    Boolean(attribute(tag, "eeimg"));
 }
 
 function attribute(tag: string, name: string): string {
@@ -2492,7 +2743,19 @@ function normalizeLinkUrl(value: string): string | undefined {
 }
 
 function stripTags(value: string): string {
-  return decodeEntities(value.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ");
+  return decodeEntities(
+    value
+      .replace(/<emoji\b[^>]*>/gi, (tag) => {
+        const alt = attribute(tag, "alt").trim();
+        return alt ? " " + alt + " " : " ";
+      })
+      .replace(/<img\b[^>]*>/gi, (tag) => {
+        if (!isInlineIcon(tag)) return " ";
+        const alt = attribute(tag, "alt").trim();
+        return alt ? " " + alt + " " : " ";
+      })
+      .replace(/<[^>]*>/g, " "),
+  ).replace(/\s+/g, " ");
 }
 
 function zhihuSourceLanguages(...parts: string[]): string[] | undefined {
