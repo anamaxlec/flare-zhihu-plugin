@@ -1,4 +1,5 @@
 {
+  "error.accountMismatch": "Verify the original account to continue",
   "plugin.name": "Zhihu",
   "plugin.description": "Zhihu hot list, recommendations, following feed, answers and articles",
   "platform.name": "Zhihu",

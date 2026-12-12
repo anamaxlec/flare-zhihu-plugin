@@ -671,7 +671,7 @@ const recommendOlder = await plugin.capabilities.timeline.page(
   context,
 );
 assert.equal(recommendOlder.endReached, true);
-assert.equal(recommendOlder.items[0].post.key.id, "article:789");
+assert.equal(recommendOlder.items[0].post.key.id, "article-preview:789");
 assert.equal(recommendOlder.items[0].post.media[0].url, "https://pic1.zhimg.com/article-cover.jpg");
 assert.ok(recommendOlder.items[0].post.content.value.endsWith("…"));
 assert.deepEqual(Array.from(recommendOlder.items[0].post.sourceLanguages ?? []), ["zh-Hans"]);
@@ -853,7 +853,7 @@ const answerQuestionKey = { id: "question:456", host: "www.zhihu.com" };
 const linkedQuestion = await plugin.capabilities.post.context({ key: answerQuestionKey, page: refresh }, context);
 assert.equal(linkedQuestion.items[0].post.key.id, "question:456");
 assert.equal(linkedQuestion.items[0].post.author, undefined);
-assert.equal(linkedQuestion.items[0].post.sourceChannel.name, "知乎问题");
+assert.equal(linkedQuestion.items[0].post.sourceChannel, undefined);
 assert.ok(linkedQuestion.items[0].post.content.value.includes("<h2><b>今天的热门问题</b></h2>"));
 assert.equal(linkedQuestion.items[1].post.detailType, "post");
 const otherAnswers = await plugin.capabilities.post.context({
@@ -876,7 +876,7 @@ const pinTimeline = await plugin.capabilities.profile.timeline({
   profile: { id: "abc", host: "www.zhihu.com" }, tabId: "pins", page: refresh, parameters: {},
 }, context);
 const pinPreview = pinTimeline.items[0].post;
-assert.equal(pinPreview.key.id, "pin:" + pinId);
+assert.equal(pinPreview.key.id, "pin-preview:" + pinId);
 assert.equal(pinPreview.detailType, "post");
 assert.equal(pinPreview.media[1].previewUrl, "https://pic1.zhimg.com/small.jpg");
 assert.equal(pinPreview.url, pinUrl);
@@ -974,7 +974,7 @@ assert.doesNotMatch(nativeAnswer.post.content.value, /查看问题/);
 assert.match(nativeAnswer.post.content.value, /<figure><img src="https:\/\/pic1\.zhimg\.com\/real\.jpg"/);
 // C2: Use Flare's native top message and the same question route as a direct question link.
 const questionJump = nativeAnswer.presentation.message;
-assert.equal(questionJump.text, "查看问题 ›");
+assert.equal(questionJump.text, "查看问题 · 2 个回答 ›");
 assert.equal(questionJump.icon, "List");
 assert.equal(questionJump.target.type, "post");
 assert.equal(questionJump.target.key.id, deepLinkQuestion.post.key.id);
@@ -986,7 +986,15 @@ for (const key of [articleDetail.key, pinPreview.key, commentsKey]) {
   assert.deepEqual(Array.from(tabs.tabs, (t) => t.id), ["comments"]);
   assert.equal(tabs.tabs[0].filter.defaultOptionId, "score");
 }
-const nativePin = await plugin.capabilities.post.detail({ key: pinPreview.key }, context);
+assert.equal(pinPreview.target.key.id, "pin:" + pinId);
+const nativePin = await plugin.capabilities.post.detail({ key: pinPreview.target.key }, context);
+assert.notEqual(nativePin.post.key.id, pinPreview.key.id);
+assert.equal(nativePin.post.target, undefined);
+const articleCard = recommendOlder.items[0].post;
+assert.equal(articleCard.target.key.id, "article:789");
+const fullArticle = await plugin.capabilities.post.detail({ key: articleCard.target.key }, context);
+assert.notEqual(fullArticle.post.key.id, articleCard.key.id);
+assert.match(fullArticle.post.content.value, /文章正文/);
 assert.match(nativePin.post.content.value, /想法全文最后一段/);
 const defaultComments = await plugin.capabilities.post.contextPage(
   { key: nativeAnswerKey, tabId: "comments", page: refresh },
@@ -1014,6 +1022,55 @@ assert.equal(replyPreview.totalCount, 2);
 assert.equal(replyPreview.items.length, 1);
 assert.equal(replyPreview.items[0].author.displayName, "Carol");
 assert.match(replyPreview.items[0].content.value, /赞同最新评论/);
+// C3: Missing nested previews should not prevent reading an authenticated comment page.
+const autoIds = [];
+let limited = false;
+overrideRoute = request => {
+  const path = new URL(request.url).pathname;
+  if (path === "/api/v4/comment_v5/articles/789/root_comment") {
+    return json({ data: [3, 5, 4, 2, 1, 1, 1].map((count, i) => ({
+      id: "auto" + i, content: "主评论[大哭]", child_comment_count: count,
+      child_comments: i === 5 ? [{}] : i === 6 ? [{ id: "inline", content: "已有回复[大哭]" }] : [],
+    })), paging: { is_end: true } });
+  }
+  const match = /comment_v5\/comment\/(auto\d+)\/child_comment/.exec(path);
+  if (match) {
+    autoIds.push(match[1]);
+    if (limited) return { ...json({}), status: 429 };
+    return json({ data: [{ id: "child" + match[1], content: "已补全[捂脸]" }] });
+  }
+};
+const autoComments = () => plugin.capabilities.post.contextPage(
+  { key: articleDetail.key, tabId: "comments", filterId: "ts", page: refresh }, context,
+);
+const autoPage = await autoComments();
+const crying = '<emoji target="https://pic1.zhimg.com/v2-41f74f3795489083630fa29fde6c1c4d.png" alt="[大哭]" />';
+assert.ok(autoPage.items[0].post.content.value.includes(crying));
+assert.ok(autoPage.items[6].presentation.replyPreview.items[0].content.value.includes(crying));
+assert.deepEqual(autoIds.slice().sort(), ["auto0", "auto1", "auto4", "auto5"]);
+assert.match(autoPage.items[4].presentation.replyPreview.items[0].content.value, /已补全<emoji/);
+assert.equal(autoPage.items[5].presentation.replyPreview.items.length, 1);
+assert.equal(autoPage.items[6].presentation.replyPreview.items[0].key.id, "comment:inline");
+assert.equal(autoPage.items[3].presentation.replyPreview.target.key.id, "comment-replies:auto3");
+autoIds.length = 0;
+limited = true;
+const partialPage = await autoComments();
+assert.equal(autoIds.length, 2);
+assert.equal(partialPage.items[4].presentation.replyPreview.target.key.id, "comment-replies:auto4");
+assert.equal(partialPage.items[6].presentation.replyPreview.items.length, 1);
+overrideRoute = null;
+
+await sandbox.flare.storage.open("options").write({ set: { previewMode: "off" } });
+const linksOnly = await plugin.capabilities.post.contextPage({ key: articleDetail.key, tabId: "comments", filterId: "ts", page: refresh }, context);
+assert.equal(linksOnly.items[0].presentation, undefined);
+assert.equal(linksOnly.items[0].post.target.type, "post");
+await sandbox.flare.storage.open("options").write({ set: { previewMode: "light" } });
+const previewMark = requests.length;
+const light = await plugin.capabilities.post.contextPage({ key: articleDetail.key, tabId: "comments", filterId: "ts", page: refresh }, context);
+assert.equal(requests.length - previewMark, 1);
+assert.equal(light.items[0].presentation.replyPreview.totalCount, 2);
+assert.equal(light.items[0].presentation.replyPreview.items.length, 0);
+await sandbox.flare.storage.open("options").write({ set: { previewMode: "full" } });
 const articleComments = await plugin.capabilities.post.contextPage(
   { key: articleDetail.key, tabId: "comments", filterId: "ts", page: refresh },
   context,
@@ -1052,7 +1109,7 @@ assert.deepEqual(Array.from(leafSubTabs.tabs), []);
 
 const question = await plugin.capabilities.post.detail({ key: questionKey }, context);
 assert.equal(question.post.author, undefined);
-assert.equal(question.post.sourceChannel.name, "知乎问题");
+assert.equal(question.post.sourceChannel, undefined);
 assert.ok(question.post.content.value.includes("<h2><b>今天的热门问题</b></h2>"));
 assert.ok(question.post.content.value.includes("提问者小王 提问"));
 assert.ok(question.post.content.value.includes("问题完整描述"));
@@ -1077,8 +1134,16 @@ assert.equal(folder.title.value, "我的收藏");
 const collection = await plugin.capabilities.timeline.page({
   timelineId: folder.id, page: refresh, parameters: {},
 }, context);
-assert.equal(collection.items[0].post.key.id, "pin:" + pinId);
-assert.equal(collection.items[1].post.key.id, "article:789");
+assert.equal(collection.items[0].post.key.id, "pin-preview:" + pinId);
+assert.equal(collection.items[1].post.key.id, "article-preview:789");
+
+const preferences = sandbox.flare.storage.open("options");
+await preferences.write({ set: { collectionQuery: "文章" } });
+const matching = await plugin.capabilities.timeline.page({ timelineId: folder.id, page: refresh, parameters: {} }, context);
+assert.deepEqual(Array.from(matching.items, row => row.post.key.id), ["article-preview:789"]);
+await preferences.write({ set: { collectionQuery: "" } });
+const scopedSearch = await plugin.capabilities.search.posts({ query: "收藏:456 文章", page: refresh }, context);
+assert.equal(scopedSearch.items[0].post.key.id, "article-preview:789");
 
 const notifications = await plugin.capabilities.notification.page({ filterId: "all", page: refresh }, context);
 const [firstNotice, secondNotice] = notifications.items;
@@ -1090,10 +1155,15 @@ assert.notEqual(firstNotice.message.key.id, secondNotice.message.key.id);
 const query = "Flare & 知乎";
 const searchPosts = await plugin.capabilities.search.posts({ query, page: refresh }, context);
 assert.equal(searchPosts.items[0].post.key.id, "answer:123");
+await preferences.write({ set: { blockedKeywords: "搜索回答摘要" } });
+assert.equal((await plugin.capabilities.search.posts({ query, page: refresh }, context)).items.length, 0);
+await preferences.write({ set: { filterSearch: false } });
+assert.equal((await plugin.capabilities.search.posts({ query, page: refresh }, context)).items[0].post.key.id, "answer:123");
+await preferences.write({ set: { blockedKeywords: "", filterSearch: true } });
 const moreSearch = await plugin.capabilities.search.posts({
   query, page: older(searchPosts.olderCursor),
 }, context);
-assert.equal(moreSearch.items[0].post.key.id, "pin:" + pinId);
+assert.equal(moreSearch.items[0].post.key.id, "pin-preview:" + pinId);
 const searchProfiles = await plugin.capabilities.search.profiles({ query, page: refresh }, context);
 assert.equal(searchProfiles.items[0].handle, "alice");
 const trending = await plugin.capabilities.search.discoverHashtags({ query: "", page: refresh }, context);
@@ -1121,7 +1191,11 @@ assert.deepEqual(
 );
 
 // Deep link bare numeric answer resolution
+const mark = requests.length;
+const beforeDetail = await plugin.capabilities.post.contextTabs({ key: { id: "123", host: "www.zhihu.com" } }, context);
+assert.equal(beforeDetail.tabs[0].id, "comments");
 const deepLinkAnswer = await plugin.capabilities.post.detail({ key: { id: "123", host: "www.zhihu.com" } }, context);
+assert.deepEqual(requests.slice(mark).map(r => new URL(r.url).pathname), ["/api/v4/questions/123", "/api/v4/answers/123"]);
 assert.equal(deepLinkAnswer.post.key.id, "123");
 assert.equal(deepLinkAnswer.post.url, "https://www.zhihu.com/question/456/answer/123");
 assert.match(deepLinkAnswer.post.content.value, /<h2><b>如何评价 Flutter？<\/b><\/h2><p>正文<\/p>/);
@@ -1244,6 +1318,11 @@ await assert.rejects(
   plugin.capabilities.search.posts({ query: "test", page: refresh }, context),
   (err) => err.code === "ChallengeRequired" && err.challenge?.url === "https://www.zhihu.com/account/unhuman?type=unhuman",
 );
+overrideRoute = null;
+const oldRevision = credentialRevision;
+overrideRoute = () => json({ id: "other", user_type: "people" });
+await assert.rejects(plugin.capabilities.sessionChallenge.complete({ cookies: { cookies: [] } }, context), { code: "AuthenticationRequired" });
+assert.equal(credentialRevision, oldRevision);
 overrideRoute = null;
 const recovered = await plugin.capabilities.sessionChallenge.complete(
   {

@@ -50,6 +50,7 @@ const QUESTION_DETAIL_INCLUDE =
   "detail,excerpt,author,answer_count,follower_count,visit_count,topics,created,created_time,updated_time";
 const RECOMMEND_PATH = "/api/v3/feed/topstory/recommend";
 const PAGE_SIZE = 20;
+const UNKNOWN_DATE = "-100001-12-31T23:59:59.999999999Z";
 const MAX_PAGE_SIZE = 20;
 const PREVIEW_LENGTH = 144;
 const SESSION_COOKIE_NAMES = new Set(["z_c0", "d_c0", "_xsrf", "SESSIONID", "KLBRSID"]);
@@ -62,6 +63,9 @@ type PluginOptions = {
   hidePaidContent: boolean;
   hideVideoItems: boolean;
   showCommentPreviews: boolean;
+  fetchCommentPreviews: boolean;
+  filterSearch: boolean;
+  collectionQuery: string;
   defaultAnswerSort: "default" | "updated";
   defaultCommentSort: "score" | "ts";
   blockedKeywords: string[];
@@ -71,6 +75,9 @@ const DEFAULT_OPTIONS: PluginOptions = {
   hidePaidContent: false,
   hideVideoItems: false,
   showCommentPreviews: true,
+  fetchCommentPreviews: true,
+  filterSearch: true,
+  collectionQuery: "",
   defaultAnswerSort: "default",
   defaultCommentSort: "score",
   blockedKeywords: [],
@@ -225,7 +232,12 @@ defineFlareSocialPlugin({
           return loadFollowing(request.page, context);
         }
         const collection = /^collection-(\d+)$/.exec(request.timelineId);
-        if (collection) return loadCollection(collection[1], request.page, context);
+        if (collection) {
+          const options = await readOptions();
+          return options.collectionQuery
+            ? searchCollection(collection[1], options.collectionQuery, request.page, context, options)
+            : loadCollection(collection[1], request.page, context, options);
+        }
         fail("Unsupported", "error.timelineUnknown", "未知的知乎时间线：{id}", { id: request.timelineId });
       },
     },
@@ -239,8 +251,14 @@ defineFlareSocialPlugin({
     },
     search: {
       async posts(request, context) {
+        const collection = /^收藏[:：](\d+)\s+(.+)$/.exec(request.query.trim());
+        if (collection) return searchCollection(collection[1], collection[2], request.page, context);
+        const saved = await readOptions();
+        const options = saved.filterSearch ? saved : DEFAULT_OPTIONS;
         return loadSearch(request, "general", context, (result) => {
-          const post = mapFeedTarget(result, context);
+          if (options.hidePaidContent && isPaidTarget(undefined, result)) return undefined;
+          const post = mapFeedTarget(result, context, undefined, options);
+          if (post && isKeywordBlocked(post, options.blockedKeywords)) return undefined;
           return post ? { type: "post", post } : undefined;
         });
       },
@@ -292,6 +310,9 @@ defineFlareSocialPlugin({
           return { post: await loadCommentPost(commentId, request.key, context) };
         }
         const ref = parseArticleKey(request.key.id);
+        if (ref && /^(?:article|pin)-preview:/.test(request.key.id)) {
+          return { post: await loadContentPreview(ref, context) };
+        }
         if (ref?.kind === "answer" && !request.key.id.startsWith("answer-detail:")) {
           return loadCachedAnswerPost(ref, request.key.id, context);
         }
@@ -301,9 +322,9 @@ defineFlareSocialPlugin({
         }
         return { post: await loadQuestionPost(request.key.id, context) };
       },
-      async contextTabs(request) {
+      async contextTabs(request, context) {
         const options = await readOptions();
-        const directRef = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+        const directRef = contentCommentsRef(request.key.id) ?? await resolvedContentRef(request.key.id, context);
         if (directRef) {
           return {
             tabs: [{
@@ -359,7 +380,7 @@ defineFlareSocialPlugin({
       },
       async contextPage(request, context) {
         const options = await readOptions();
-        const commentsRef = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+        const commentsRef = contentCommentsRef(request.key.id) ?? await resolvedContentRef(request.key.id, context);
         if (commentsRef) {
           const orderBy = request.filterId === "ts"
             ? "ts"
@@ -385,7 +406,7 @@ defineFlareSocialPlugin({
       },
       async context(request, context) {
         const options = await readOptions();
-        const ref = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+        const ref = contentCommentsRef(request.key.id) ?? await resolvedContentRef(request.key.id, context);
         if (ref) return loadRootComments(ref, request.page, context, options.defaultCommentSort, false, options);
         const commentId = parseCommentKey(request.key.id);
         if (commentId) {
@@ -417,7 +438,7 @@ defineFlareSocialPlugin({
               type: "message",
               message: {
                 key: { id: "answers-entry:" + ref.id, host: accountHost(context) },
-                createdAt: nowIso(),
+                createdAt: UNKNOWN_DATE,
                 icon: "List",
                 text: chinese ? "按默认 / 最新排序查看全部回答 ›" : "Sort & view all answers ›",
                 target: { type: "post", key: { id: "question:" + ref.id, host: accountHost(context) } },
@@ -465,17 +486,18 @@ defineFlareSocialPlugin({
           "&limit=" +
           String(limit);
         const root = await apiGet(path, context);
+        const options = await readOptions();
         const items: TimelineItemV1[] = [];
         for (const value of asArray(root.data)) {
           const obj = asObject(value);
-          if (!obj) continue;
+          if (!obj || (options.hidePaidContent && isPaidTarget(undefined, obj))) continue;
           const post =
             tabId === "answers"
               ? mapAnswerPreview(obj, undefined, context)
               : tabId === "articles"
                 ? mapArticlePreview(obj, undefined, context)
                 : mapPinPreview(obj, context);
-          if (post) items.push({ type: "post", post });
+          if (post && !isKeywordBlocked(post, options.blockedKeywords)) items.push({ type: "post", post });
         }
         return pageFromOffset(root, offset, limit, items);
       },
@@ -505,8 +527,9 @@ async function loadContentPostDetail(
   ref: ArticleRef,
   context: PluginInvocationContextV1,
   key?: EntityKeyV1,
+  resolved?: JsonObject,
 ): Promise<{ post: PostV1; presentation?: PostPresentationV1 }> {
-  const root: JsonObject = { ...await loadContent(ref, context), id: ref.id };
+  const root: JsonObject = { ...(resolved ?? await loadContent(ref, context)), id: ref.id };
   const post = ref.kind === "pin" ? mapPinPreview(root, context) :
     ref.kind === "answer" ? mapAnswerPreview(root, undefined, context) :
     mapArticlePreview(root, undefined, context);
@@ -516,12 +539,17 @@ async function loadContentPostDetail(
     ? mapPinDetail(root, post.key, ref.id, context)
     : mapArticleDetail(ref, root, post.key, context, false);
   const title = ref.kind === "pin" ? pinTitle(root) : article.title;
+  const answerCount = numberOrUndefined(asObject(root.question)?.answer_count);
+  const chinese = context.locale.toLowerCase().startsWith("zh");
+  const questionLink = (chinese ? "查看问题" : "View question") +
+    (answerCount === undefined ? "" : " · " + answerCount + (chinese ? " 个回答" : answerCount === 1 ? " answer" : " answers")) + " ›";
   const bodyHtml = article.content.value;
   const content = (title ? "<h2><b>" + escapeHtml(title) + "</b></h2>" : "") + bodyHtml;
   const questionId = ref.kind === "answer" ? answerQuestionId(root) : undefined;
   return {
     post: {
       ...post,
+      target: undefined,
       key: key ?? post.key,
       content: { format: "html", value: content },
       sourceLanguages: zhihuSourceLanguages(title, stripTags(bodyHtml)),
@@ -534,7 +562,7 @@ async function loadContentPostDetail(
           key: { ...post.key, id: "question-jump:" + ref.id },
           createdAt: post.createdAt,
           icon: "List",
-          text: context.locale.toLowerCase().startsWith("zh") ? "查看问题 ›" : "View question ›",
+          text: questionLink,
           target: { type: "post", key: { id: questionId, host: post.key.host } },
         },
       },
@@ -587,47 +615,59 @@ function readOnlyPostActions(
   return actions.length ? actions : undefined;
 }
 
-function resolvedContentRef(id: string): ArticleRef | undefined {
+type ResolvedLink = { ref: ArticleRef; body: JsonObject };
+const resolving = new Map<string, Promise<ResolvedLink>>();
+let pendingDetail: { key: string; expires: number; result: ResolvedLink } | undefined;
+
+function resolutionKey(id: string, context: PluginInvocationContextV1): string {
+  return JSON.stringify([context.origin, context.accountId, id]);
+}
+
+async function resolvedContentRef(id: string, context: PluginInvocationContextV1): Promise<ArticleRef | undefined> {
   if (!/^\d+$/.test(id)) return undefined;
-  const cached = RESOLVED_BARE_IDS.get(id);
-  return cached && cached.kind !== "question" ? cached : undefined;
+  const ref = RESOLVED_BARE_IDS.get(resolutionKey(id, context)) ?? (await resolveLink(id, context)).ref;
+  return ref.kind === "question" ? undefined : ref;
+}
+
+async function resolveLink(id: string, context: PluginInvocationContextV1): Promise<ResolvedLink> {
+  const key = resolutionKey(id, context);
+  if (pendingDetail?.key === key && pendingDetail.expires > Date.now()) return pendingDetail.result;
+  const pending = resolving.get(key);
+  if (pending) return pending;
+  const query = async (): Promise<ResolvedLink> => {
+    const known = RESOLVED_BARE_IDS.get(key);
+    const kinds: ArticleKind[] = known ? [known.kind] : ["question", "answer", "pin"];
+    for (const kind of kinds) {
+      const ref = { kind, id };
+      const include = kind === "question" ? QUESTION_DETAIL_INCLUDE :
+        kind === "pin" ? "topics" : ANSWER_DETAIL_INCLUDE + ",reaction,relationship.voting";
+      const body = await apiRequest("GET", contentEndpoint(ref) + "?include=" + include, context, true);
+      if (!body || body.is_deleted === true) continue;
+      rememberResolvedBareId(key, ref);
+      const result = { ref, body };
+      pendingDetail = { key, expires: Date.now() + 15000, result };
+      return result;
+    }
+    fail("NotFound", "error.contentNotFound", "这条知乎内容不存在或已被删除");
+  };
+  resolving.set(key, query());
+  try {
+    return await resolving.get(key)!;
+  } finally {
+    resolving.delete(key);
+  }
 }
 
 async function loadBareDeepLinkDetail(
   id: string,
   context: PluginInvocationContextV1,
 ): Promise<{ post: PostV1; presentation?: PostPresentationV1 }> {
-  const cached = RESOLVED_BARE_IDS.get(id);
-  if (cached) {
-    if (cached.kind === "question") {
-      const post = await loadQuestionPost(id, context);
-      return { post: { ...post, key: { ...post.key, id } } };
-    }
-    const detail = await loadContentPostDetail(cached, context);
-    return { ...detail, post: { ...detail.post, key: { ...detail.post.key, id } } };
-  }
-  const question = await apiRequest(
-    "GET",
-    "/api/v4/questions/" + id + "?include=" + QUESTION_DETAIL_INCLUDE,
-    context,
-    true,
-  );
-  if (question) {
-    rememberResolvedBareId(id, { kind: "question", id });
-    const post = mapQuestionPreview({ ...question, id }, context, undefined, undefined, true);
-    if (!post) fail("InvalidResponse", "error.questionIncomplete", "知乎问题资料不完整");
-    return { post: { ...post, key: { ...post.key, id } } };
-  }
-  for (const kind of ["answer", "pin"] as const) {
-    const include = kind === "pin" ? "topics" : ANSWER_DETAIL_INCLUDE;
-    const root = await apiRequest("GET", contentEndpoint({ kind, id }) + "?include=" + include, context, true);
-    if (root && root.is_deleted !== true) {
-      rememberResolvedBareId(id, { kind, id });
-      const detail = await loadContentPostDetail({ kind, id }, context);
-      return { ...detail, post: { ...detail.post, key: { ...detail.post.key, id } } };
-    }
-  }
-  fail("NotFound", "error.contentNotFound", "这条知乎内容不存在或已被删除");
+  const { ref, body } = await resolveLink(id, context);
+  if (pendingDetail?.result.body === body) pendingDetail = undefined;
+  if (ref.kind !== "question") return loadContentPostDetail(ref, context, { id, host: accountHost(context) }, body);
+  const post = mapQuestionPreview({ ...body, id }, context, undefined, undefined, true);
+  if (!post) fail("InvalidResponse", "error.questionIncomplete", "知乎问题资料不完整");
+  return { post: { ...post, key: { ...post.key, id } } };
 }
 
 async function completeSessionChallenge(
@@ -686,6 +726,10 @@ async function completeSessionChallenge(
   if (root.user_type === "guest" || !text(root.id).trim()) {
     fail("AuthenticationRequired", "error.loginExpired", "知乎登录已过期，请重新登录");
   }
+  const verifiedId = text(root.id).trim();
+  if (verifiedId !== context.accountId || (baseObj.userId && verifiedId !== baseObj.userId)) {
+    fail("AuthenticationRequired", "error.accountMismatch", "请使用原知乎账号完成验证");
+  }
   const finalCookies = mergeCookieUpdates(mergedCookies, parseSetCookieHeaders(response.headers));
   const nextCredential: JsonValue = {
     ...baseObj,
@@ -694,7 +738,9 @@ async function completeSessionChallenge(
     xsrf: cookieValue(finalCookies, "_xsrf") || xsrf,
     ...(userAgent ? { userAgent } : {}),
   } as JsonValue;
-  await replaceCredentialOptimistic(nextCredential, stored.revision);
+  if (!stored.revision || !await flare.credential.replace(nextCredential, { expectedRevision: stored.revision })) {
+    return { type: "pending" };
+  }
   return { type: "completed" };
 }
 
@@ -712,7 +758,10 @@ async function readOptions(): Promise<PluginOptions> {
     return {
       hidePaidContent: typeof values.hidePaidContent === "boolean" ? values.hidePaidContent : DEFAULT_OPTIONS.hidePaidContent,
       hideVideoItems: typeof values.hideVideoItems === "boolean" ? values.hideVideoItems : DEFAULT_OPTIONS.hideVideoItems,
-      showCommentPreviews: typeof values.showCommentPreviews === "boolean" ? values.showCommentPreviews : DEFAULT_OPTIONS.showCommentPreviews,
+      filterSearch: values.filterSearch !== false,
+      collectionQuery: text(values.collectionQuery).trim(),
+      fetchCommentPreviews: values.previewMode !== "light" && values.previewMode !== "off",
+      showCommentPreviews: values.previewMode !== "off" && values.showCommentPreviews !== false,
       defaultAnswerSort: values.defaultAnswerSort === "updated" ? "updated" : "default",
       defaultCommentSort: values.defaultCommentSort === "ts" ? "ts" : "score",
       blockedKeywords,
@@ -863,14 +912,15 @@ async function loadQuestionAnswers(
     refresh ? loadQuestionPost(keyId, context) : undefined,
     apiGet(path, context),
   ]);
+  const options = await readOptions();
   const items: TimelineItemV1[] = root ? [{ type: "post", post: root }] : [];
   for (const value of asArray(response.data)) {
     const entry = asObject(value);
     const answer = asObject(entry?.target);
-    if (!answer || answer.type !== "answer") continue;
+    if (!answer || answer.type !== "answer" || (options.hidePaidContent && isPaidTarget(entry, answer))) continue;
     const question = asObject(answer.question);
     const post = mapAnswerPreview({ ...answer, question: { ...question, id } }, undefined, context, undefined, false);
-    if (post) items.push({ type: "post", post });
+    if (post && !isKeywordBlocked(post, options.blockedKeywords)) items.push({ type: "post", post });
   }
   return pageFromNextUrl(response, endpoint, path, items);
 }
@@ -891,24 +941,39 @@ async function loadRootComments(
   const path = pagedPath(endpoint, "?order_by=" + orderBy + "&limit=" + clampLimit(page.limit), page);
   const root = await apiGet(path, context);
   const comments = asArray(root.data).map(asObject).filter((comment) => comment !== undefined);
-  const missingPreviews = resolvedOptions.showCommentPreviews
-    ? comments.filter((comment) =>
-      !asArray(comment.child_comments).length && (numberOrUndefined(comment.child_comment_count) ?? 0) > 0 &&
-      text(comment.id).trim(),
-    ).slice(0, 4)
-    : [];
-  const previews = new Map(await Promise.all(missingPreviews.map(async (comment) => {
-    const id = text(comment.id).trim();
-    const response = await apiGet(childCommentEndpoint(id) + "?order_by=ts&limit=2", context, true)
-      .catch(() => undefined);
-    return [id, asArray(response?.data)] as const;
-  })));
+  const previews = new Map<string, unknown[]>();
+  if (resolvedOptions.showCommentPreviews) {
+    const missing = new Map<string, number>();
+    for (const comment of comments) {
+      const id = text(comment.id).trim();
+      if (!id) continue;
+      const children = asArray(comment.child_comments).filter(child => text(asObject(child)?.id).trim());
+      if (children.length) {
+        previews.set(id, children);
+        missing.delete(id);
+        continue;
+      }
+      const count = numberOrUndefined(comment.child_comment_count) ?? 0;
+      if (resolvedOptions.fetchCommentPreviews && count > 0 && !previews.has(id)) missing.set(id, count);
+    }
+    const candidates = [...missing].sort((a, b) => Number(b[1] === 1) - Number(a[1] === 1)).slice(0, 4);
+    let stop = false;
+    for (let i = 0; i < candidates.length && !stop; i += 2) {
+      await Promise.all(candidates.slice(i, i + 2).map(async ([id]) => {
+        try {
+          const response = await apiGet(childCommentEndpoint(id) + "?order_by=ts&limit=2", context, true);
+          previews.set(id, asArray(response.data));
+        } catch (error) {
+          // C3: Keep the root comments and navigation usable if optional previews are unavailable.
+          if (asObject(error)?.code !== "NotFound") stop = true;
+        }
+      }));
+    }
+  }
   const items = comments.flatMap((comment) => {
     const post = mapComment(comment, ref, context);
     if (!post) return [];
-    const children = resolvedOptions.showCommentPreviews
-      ? (previews.get(text(comment.id).trim()) ?? asArray(comment.child_comments))
-      : [];
+    const children = previews.get(text(comment.id).trim()) ?? [];
     return [resolvedOptions.showCommentPreviews ? commentItem(post, children, ref, context) : { type: "post" as const, post }];
   });
   if (includeSortBanner && page.direction === "refresh" && page.limit > 1 && items.length > 0) {
@@ -917,7 +982,7 @@ async function loadRootComments(
       type: "message",
       message: {
         key: { id: "comments-entry:" + ref.kind + ":" + ref.id, host: accountHost(context) },
-        createdAt: nowIso(),
+        createdAt: UNKNOWN_DATE,
         icon: "Messages",
         text: chinese ? "按默认 / 最新排序查看全部评论 ›" : "Sort & view all comments ›",
         target: { type: "post", key: { id: "comments:" + ref.kind + ":" + ref.id, host: accountHost(context) } },
@@ -1004,13 +1069,27 @@ async function loadCollectionTabs(
   return pageFromNextUrl(root, endpoint, path, sections);
 }
 
+async function searchCollection(
+  id: string, query: string, page: PageRequestV1, context: PluginInvocationContextV1, options?: PluginOptions,
+): Promise<PageV1<TimelineItemV1>> {
+  const word = query.trim().toLowerCase();
+  const preferences = options ?? await readOptions();
+  for (let batch = 0; ; batch++) {
+    const result = await loadCollection(id, page, context, preferences);
+    const items = (result.items ?? []).filter(item =>
+      item.type === "post" && stripTags(item.post.content.value).toLowerCase().includes(word));
+    if (items.length || !result.olderCursor || batch >= 2) return { ...result, items };
+    page = { ...page, direction: "older", cursor: result.olderCursor };
+  }
+}
+
 async function loadCollection(
   id: string,
   page: PageRequestV1,
   context: PluginInvocationContextV1,
+  options: PluginOptions,
 ): Promise<PageV1<TimelineItemV1>> {
   if (page.direction === "newer") fail("Unsupported", "error.collectionNewerUnsupported", "知乎收藏夹不支持更新方向的分页");
-  const options = await readOptions();
   const endpoint = "/api/v4/collections/" + id + "/items";
   const path = pagedPath(endpoint, "?limit=" + clampLimit(page.limit) + "&offset=0", page);
   const root = await apiGet(path, context);
@@ -1188,6 +1267,8 @@ async function loadHot(
   const items: TimelineItemV1[] = [];
   const data = asArray(root.data);
   for (; index < data.length && items.length < limit; index += 1) {
+    const entry = asObject(data[index]);
+    if (options.hidePaidContent && isPaidTarget(entry, asObject(entry?.target))) continue;
     const item = mapHotItem(data[index], index + 1, context);
     if (item && !isKeywordBlocked(item, options.blockedKeywords)) items.push({ type: "post", post: item });
   }
@@ -1349,7 +1430,7 @@ function mapAnswerPreview(
     createdAt:
       createdAtOverride ??
       isoFromTimestamp(target.created_time ?? target.updated_time) ??
-      nowIso(),
+      UNKNOWN_DATE,
     content: {
       format: "html",
       value: titleAndBody(title, excerpt),
@@ -1383,10 +1464,11 @@ function mapArticlePreview(
   const title = decodeEntities(text(target.title)).trim();
   const body = text(target.content);
   const excerpt = previewText(body) || previewText(text(target.excerpt));
-  const keyId = "article:" + id;
+  const keyId = "article-preview:" + id;
   const voteCount = numberOrUndefined(target.voteup_count);
   const commentCount = numberOrUndefined(target.comment_count);
   return {
+    target: { type: "post", key: { id: "article:" + id, host: accountHost(context) } },
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
     authorSubtitle: authorSubtitleOf(target.author),
@@ -1395,7 +1477,7 @@ function mapArticlePreview(
       isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated_time,
       ) ??
-      nowIso(),
+      UNKNOWN_DATE,
     content: {
       format: "html",
       value: titleAndBody(title, excerpt),
@@ -1423,15 +1505,16 @@ function mapPinPreview(
   if (!id) return undefined;
   const excerpt = pinExcerpt(target);
   const title = pinTitle(target) || (excerpt ? "" : pinLabel(context));
-  const keyId = "pin:" + id;
+  const keyId = "pin-preview:" + id;
   const voteCount = numberOrUndefined(target.like_count ?? target.reaction_count);
   const commentCount = numberOrUndefined(target.comment_count);
   return {
+    target: { type: "post", key: { id: "pin:" + id, host: accountHost(context) } },
     key: { id: keyId, host: accountHost(context) },
     author: mapAuthor(target.author, context),
     authorSubtitle: authorSubtitleOf(target.author),
     createdAt:
-      isoFromTimestamp(target.created ?? target.created_time) ?? nowIso(),
+      isoFromTimestamp(target.created ?? target.created_time) ?? UNKNOWN_DATE,
     content: { format: "html", value: titleAndBody(title, excerpt) },
     sourceLanguages: zhihuSourceLanguages(title, excerpt),
     media: pinMedia(target, keyId),
@@ -1487,7 +1570,7 @@ function mapQuestionPreview(
   return {
     key: { id: "question:" + id, host: accountHost(context) },
     createdAt:
-      isoFromTimestamp(target.created ?? target.created_time ?? target.updated_time) ?? nowIso(),
+      isoFromTimestamp(target.created ?? target.created_time ?? target.updated_time) ?? UNKNOWN_DATE,
     content: {
       format: "html",
       value: content,
@@ -1498,7 +1581,6 @@ function mapQuestionPreview(
     url: "https://www.zhihu.com/question/" + encodeURIComponent(id),
     repliesCount: answerCount,
     actions: readOnlyPostActions(undefined, answerCount),
-    ...(full ? { sourceChannel: { id: "zhihu-question", name: chinese ? "知乎问题" : "Zhihu Question" } } : {}),
   } as PostV1;
 }
 
@@ -1524,7 +1606,7 @@ function mapVideoPreview(
     createdAt:
       isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated,
-      ) ?? nowIso(),
+      ) ?? UNKNOWN_DATE,
     content: { format: "html", value: titleAndBody(title, excerpt) },
     sourceLanguages: zhihuSourceLanguages(title, excerpt),
     media: imageMedia(
@@ -1598,7 +1680,7 @@ function mapMoment(
   const targetId = text(target.id).trim();
   if (!targetId) return undefined;
   const createdAt =
-    isoFromTimestamp(entry.created_time) ?? nowIso();
+    isoFromTimestamp(entry.created_time ?? target.created_time ?? target.created) ?? UNKNOWN_DATE;
   const thumbnail = text(target.thumbnail) || text(target.cover_url);
   let post: PostV1 | undefined;
   if (targetType === "answer") {
@@ -1693,7 +1775,7 @@ function mapArticleDetail(
   const createdAt =
     isoFromTimestamp(
       root.created_time ?? root.updated_time ?? root.created ?? root.updated,
-    ) ?? nowIso();
+    ) ?? UNKNOWN_DATE;
   return {
     key,
     title,
@@ -1859,7 +1941,7 @@ function mapComment(
     authorSubtitle: compactPreview
       ? sanitizeSingleLine(extraSubtitle, 60)
       : authorSubtitleOf(authorObject, extraSubtitle || undefined),
-    createdAt: isoFromTimestamp(comment.created_time) ?? nowIso(),
+    createdAt: isoFromTimestamp(comment.created_time) ?? UNKNOWN_DATE,
     content: { format: "html", value: mainHtml },
     sourceLanguages: zhihuSourceLanguages(stripTags(body)),
     media,
@@ -2127,19 +2209,6 @@ async function readCredentialSnapshot(): Promise<{ value: JsonValue; revision?: 
   }
 }
 
-async function replaceCredentialOptimistic(value: JsonValue, revision?: string): Promise<void> {
-  if (revision) {
-    const replaced = await flare.credential.replace(value, { expectedRevision: revision });
-    if (replaced) return;
-    const latest = await readCredentialSnapshot();
-    if (latest.revision) {
-      await flare.credential.replace(value, { expectedRevision: latest.revision });
-      return;
-    }
-  }
-  await flare.credential.replace(value);
-}
-
 async function syncResponseCookies(
   headers: Record<string, string[]>,
   context: PluginInvocationContextV1,
@@ -2250,9 +2319,9 @@ function parseRetryAfter(headers: Record<string, string[]>): number | undefined 
 }
 
 function parseArticleKey(id: string): ArticleRef | undefined {
-  const match = /^(answer(?:-detail)?|question-answer|article|pin|question):(\d+)$/.exec(id);
+  const match = /^(answer(?:-detail)?|question-answer|article(?:-preview)?|pin(?:-preview)?|question):(\d+)$/.exec(id);
   if (!match) return undefined;
-  const kind = match[1];
+  const kind = match[1].replace(/-preview$/, "");
   return { kind: kind === "question-answer" || kind === "answer-detail" ? "answer" : kind as ArticleKind, id: match[2] };
 }
 
@@ -2905,10 +2974,6 @@ function isoFromTimestamp(value: unknown): string | undefined {
   const milliseconds = raw > 1e12 ? raw : raw * 1000;
   const date = new Date(milliseconds);
   return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
-}
-
-function nowIso(): string {
-  return new Date().toISOString();
 }
 
 function accountHost(context: PluginInvocationContextV1): string {

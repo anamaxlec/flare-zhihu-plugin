@@ -165,6 +165,7 @@
   var QUESTION_DETAIL_INCLUDE = "detail,excerpt,author,answer_count,follower_count,visit_count,topics,created,created_time,updated_time";
   var RECOMMEND_PATH = "/api/v3/feed/topstory/recommend";
   var PAGE_SIZE = 20;
+  var UNKNOWN_DATE = "-100001-12-31T23:59:59.999999999Z";
   var MAX_PAGE_SIZE = 20;
   var PREVIEW_LENGTH = 144;
   var SESSION_COOKIE_NAMES = /* @__PURE__ */ new Set(["z_c0", "d_c0", "_xsrf", "SESSIONID", "KLBRSID"]);
@@ -176,6 +177,9 @@
     hidePaidContent: false,
     hideVideoItems: false,
     showCommentPreviews: true,
+    fetchCommentPreviews: true,
+    filterSearch: true,
+    collectionQuery: "",
     defaultAnswerSort: "default",
     defaultCommentSort: "score",
     blockedKeywords: []
@@ -309,7 +313,10 @@
             return loadFollowing(request.page, context);
           }
           const collection = /^collection-(\d+)$/.exec(request.timelineId);
-          if (collection) return loadCollection(collection[1], request.page, context);
+          if (collection) {
+            const options = await readOptions();
+            return options.collectionQuery ? searchCollection(collection[1], options.collectionQuery, request.page, context, options) : loadCollection(collection[1], request.page, context, options);
+          }
           fail("Unsupported", "error.timelineUnknown", "\u672A\u77E5\u7684\u77E5\u4E4E\u65F6\u95F4\u7EBF\uFF1A{id}", { id: request.timelineId });
         }
       },
@@ -323,8 +330,14 @@
       },
       search: {
         async posts(request, context) {
+          const collection = /^收藏[:：](\d+)\s+(.+)$/.exec(request.query.trim());
+          if (collection) return searchCollection(collection[1], collection[2], request.page, context);
+          const saved = await readOptions();
+          const options = saved.filterSearch ? saved : DEFAULT_OPTIONS;
           return loadSearch(request, "general", context, (result) => {
-            const post = mapFeedTarget(result, context);
+            if (options.hidePaidContent && isPaidTarget(void 0, result)) return void 0;
+            const post = mapFeedTarget(result, context, void 0, options);
+            if (post && isKeywordBlocked(post, options.blockedKeywords)) return void 0;
             return post ? { type: "post", post } : void 0;
           });
         },
@@ -375,6 +388,9 @@
             return { post: await loadCommentPost(commentId, request.key, context) };
           }
           const ref = parseArticleKey(request.key.id);
+          if (ref && /^(?:article|pin)-preview:/.test(request.key.id)) {
+            return { post: await loadContentPreview(ref, context) };
+          }
           if (ref?.kind === "answer" && !request.key.id.startsWith("answer-detail:")) {
             return loadCachedAnswerPost(ref, request.key.id, context);
           }
@@ -384,9 +400,9 @@
           }
           return { post: await loadQuestionPost(request.key.id, context) };
         },
-        async contextTabs(request) {
+        async contextTabs(request, context) {
           const options = await readOptions();
-          const directRef = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+          const directRef = contentCommentsRef(request.key.id) ?? await resolvedContentRef(request.key.id, context);
           if (directRef) {
             return {
               tabs: [{
@@ -442,7 +458,7 @@
         },
         async contextPage(request, context) {
           const options = await readOptions();
-          const commentsRef = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+          const commentsRef = contentCommentsRef(request.key.id) ?? await resolvedContentRef(request.key.id, context);
           if (commentsRef) {
             const orderBy = request.filterId === "ts" ? "ts" : request.filterId === "score" ? "score" : options.defaultCommentSort;
             return loadRootComments(commentsRef, request.page, context, orderBy, false, options);
@@ -460,7 +476,7 @@
         },
         async context(request, context) {
           const options = await readOptions();
-          const ref = contentCommentsRef(request.key.id) ?? resolvedContentRef(request.key.id);
+          const ref = contentCommentsRef(request.key.id) ?? await resolvedContentRef(request.key.id, context);
           if (ref) return loadRootComments(ref, request.page, context, options.defaultCommentSort, false, options);
           const commentId = parseCommentKey(request.key.id);
           if (commentId) {
@@ -492,7 +508,7 @@
                 type: "message",
                 message: {
                   key: { id: "answers-entry:" + ref.id, host: accountHost(context) },
-                  createdAt: nowIso(),
+                  createdAt: UNKNOWN_DATE,
                   icon: "List",
                   text: chinese ? "\u6309\u9ED8\u8BA4 / \u6700\u65B0\u6392\u5E8F\u67E5\u770B\u5168\u90E8\u56DE\u7B54 \u203A" : "Sort & view all answers \u203A",
                   target: { type: "post", key: { id: "question:" + ref.id, host: accountHost(context) } }
@@ -532,12 +548,13 @@
           const memberId = await memberSubresourceId(request.profile.id, context);
           const path = "/api/v4/members/" + encodeURIComponent(memberId) + "/" + tabId + "?offset=" + String(offset) + "&limit=" + String(limit);
           const root = await apiGet(path, context);
+          const options = await readOptions();
           const items = [];
           for (const value of asArray(root.data)) {
             const obj = asObject(value);
-            if (!obj) continue;
+            if (!obj || options.hidePaidContent && isPaidTarget(void 0, obj)) continue;
             const post = tabId === "answers" ? mapAnswerPreview(obj, void 0, context) : tabId === "articles" ? mapArticlePreview(obj, void 0, context) : mapPinPreview(obj, context);
-            if (post) items.push({ type: "post", post });
+            if (post && !isKeywordBlocked(post, options.blockedKeywords)) items.push({ type: "post", post });
           }
           return pageFromOffset(root, offset, limit, items);
         },
@@ -559,18 +576,22 @@
     if (!root || root.is_deleted === true) fail("NotFound", "error.contentNotFound", "\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
     return root;
   }
-  async function loadContentPostDetail(ref, context, key) {
-    const root = { ...await loadContent(ref, context), id: ref.id };
+  async function loadContentPostDetail(ref, context, key, resolved) {
+    const root = { ...resolved ?? await loadContent(ref, context), id: ref.id };
     const post = ref.kind === "pin" ? mapPinPreview(root, context) : ref.kind === "answer" ? mapAnswerPreview(root, void 0, context) : mapArticlePreview(root, void 0, context);
     if (!post) fail("InvalidResponse", "error.contentIncomplete", "\u77E5\u4E4E\u5185\u5BB9\u8D44\u6599\u4E0D\u5B8C\u6574");
     const article = ref.kind === "pin" ? mapPinDetail(root, post.key, ref.id, context) : mapArticleDetail(ref, root, post.key, context, false);
     const title = ref.kind === "pin" ? pinTitle(root) : article.title;
+    const answerCount = numberOrUndefined(asObject(root.question)?.answer_count);
+    const chinese = context.locale.toLowerCase().startsWith("zh");
+    const questionLink = (chinese ? "\u67E5\u770B\u95EE\u9898" : "View question") + (answerCount === void 0 ? "" : " \xB7 " + answerCount + (chinese ? " \u4E2A\u56DE\u7B54" : answerCount === 1 ? " answer" : " answers")) + " \u203A";
     const bodyHtml = article.content.value;
     const content = (title ? "<h2><b>" + escapeHtml(title) + "</b></h2>" : "") + bodyHtml;
     const questionId = ref.kind === "answer" ? answerQuestionId(root) : void 0;
     return {
       post: {
         ...post,
+        target: void 0,
         key: key ?? post.key,
         content: { format: "html", value: content },
         sourceLanguages: zhihuSourceLanguages(title, stripTags(bodyHtml)),
@@ -583,7 +604,7 @@
             key: { ...post.key, id: "question-jump:" + ref.id },
             createdAt: post.createdAt,
             icon: "List",
-            text: context.locale.toLowerCase().startsWith("zh") ? "\u67E5\u770B\u95EE\u9898 \u203A" : "View question \u203A",
+            text: questionLink,
             target: { type: "post", key: { id: questionId, host: post.key.host } }
           }
         }
@@ -616,43 +637,50 @@
     if (voteCount !== void 0) actions.push({ action: "Favourite", enabled: false, count: voteCount });
     return actions.length ? actions : void 0;
   }
-  function resolvedContentRef(id) {
+  var resolving = /* @__PURE__ */ new Map();
+  var pendingDetail;
+  function resolutionKey(id, context) {
+    return JSON.stringify([context.origin, context.accountId, id]);
+  }
+  async function resolvedContentRef(id, context) {
     if (!/^\d+$/.test(id)) return void 0;
-    const cached = RESOLVED_BARE_IDS.get(id);
-    return cached && cached.kind !== "question" ? cached : void 0;
+    const ref = RESOLVED_BARE_IDS.get(resolutionKey(id, context)) ?? (await resolveLink(id, context)).ref;
+    return ref.kind === "question" ? void 0 : ref;
+  }
+  async function resolveLink(id, context) {
+    const key = resolutionKey(id, context);
+    if (pendingDetail?.key === key && pendingDetail.expires > Date.now()) return pendingDetail.result;
+    const pending = resolving.get(key);
+    if (pending) return pending;
+    const query = async () => {
+      const known = RESOLVED_BARE_IDS.get(key);
+      const kinds = known ? [known.kind] : ["question", "answer", "pin"];
+      for (const kind of kinds) {
+        const ref = { kind, id };
+        const include = kind === "question" ? QUESTION_DETAIL_INCLUDE : kind === "pin" ? "topics" : ANSWER_DETAIL_INCLUDE + ",reaction,relationship.voting";
+        const body = await apiRequest("GET", contentEndpoint(ref) + "?include=" + include, context, true);
+        if (!body || body.is_deleted === true) continue;
+        rememberResolvedBareId(key, ref);
+        const result = { ref, body };
+        pendingDetail = { key, expires: Date.now() + 15e3, result };
+        return result;
+      }
+      fail("NotFound", "error.contentNotFound", "\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
+    };
+    resolving.set(key, query());
+    try {
+      return await resolving.get(key);
+    } finally {
+      resolving.delete(key);
+    }
   }
   async function loadBareDeepLinkDetail(id, context) {
-    const cached = RESOLVED_BARE_IDS.get(id);
-    if (cached) {
-      if (cached.kind === "question") {
-        const post = await loadQuestionPost(id, context);
-        return { post: { ...post, key: { ...post.key, id } } };
-      }
-      const detail = await loadContentPostDetail(cached, context);
-      return { ...detail, post: { ...detail.post, key: { ...detail.post.key, id } } };
-    }
-    const question = await apiRequest(
-      "GET",
-      "/api/v4/questions/" + id + "?include=" + QUESTION_DETAIL_INCLUDE,
-      context,
-      true
-    );
-    if (question) {
-      rememberResolvedBareId(id, { kind: "question", id });
-      const post = mapQuestionPreview({ ...question, id }, context, void 0, void 0, true);
-      if (!post) fail("InvalidResponse", "error.questionIncomplete", "\u77E5\u4E4E\u95EE\u9898\u8D44\u6599\u4E0D\u5B8C\u6574");
-      return { post: { ...post, key: { ...post.key, id } } };
-    }
-    for (const kind of ["answer", "pin"]) {
-      const include = kind === "pin" ? "topics" : ANSWER_DETAIL_INCLUDE;
-      const root = await apiRequest("GET", contentEndpoint({ kind, id }) + "?include=" + include, context, true);
-      if (root && root.is_deleted !== true) {
-        rememberResolvedBareId(id, { kind, id });
-        const detail = await loadContentPostDetail({ kind, id }, context);
-        return { ...detail, post: { ...detail.post, key: { ...detail.post.key, id } } };
-      }
-    }
-    fail("NotFound", "error.contentNotFound", "\u8FD9\u6761\u77E5\u4E4E\u5185\u5BB9\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
+    const { ref, body } = await resolveLink(id, context);
+    if (pendingDetail?.result.body === body) pendingDetail = void 0;
+    if (ref.kind !== "question") return loadContentPostDetail(ref, context, { id, host: accountHost(context) }, body);
+    const post = mapQuestionPreview({ ...body, id }, context, void 0, void 0, true);
+    if (!post) fail("InvalidResponse", "error.questionIncomplete", "\u77E5\u4E4E\u95EE\u9898\u8D44\u6599\u4E0D\u5B8C\u6574");
+    return { post: { ...post, key: { ...post.key, id } } };
   }
   async function completeSessionChallenge(request, context) {
     const path = "/api/v4/me";
@@ -705,6 +733,10 @@
     if (root.user_type === "guest" || !text(root.id).trim()) {
       fail("AuthenticationRequired", "error.loginExpired", "\u77E5\u4E4E\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
+    const verifiedId = text(root.id).trim();
+    if (verifiedId !== context.accountId || baseObj.userId && verifiedId !== baseObj.userId) {
+      fail("AuthenticationRequired", "error.accountMismatch", "\u8BF7\u4F7F\u7528\u539F\u77E5\u4E4E\u8D26\u53F7\u5B8C\u6210\u9A8C\u8BC1");
+    }
     const finalCookies = mergeCookieUpdates(mergedCookies, parseSetCookieHeaders(response.headers));
     const nextCredential = {
       ...baseObj,
@@ -713,7 +745,9 @@
       xsrf: cookieValue(finalCookies, "_xsrf") || xsrf,
       ...userAgent ? { userAgent } : {}
     };
-    await replaceCredentialOptimistic(nextCredential, stored.revision);
+    if (!stored.revision || !await flare.credential.replace(nextCredential, { expectedRevision: stored.revision })) {
+      return { type: "pending" };
+    }
     return { type: "completed" };
   }
   async function readOptions() {
@@ -726,7 +760,10 @@
       return {
         hidePaidContent: typeof values.hidePaidContent === "boolean" ? values.hidePaidContent : DEFAULT_OPTIONS.hidePaidContent,
         hideVideoItems: typeof values.hideVideoItems === "boolean" ? values.hideVideoItems : DEFAULT_OPTIONS.hideVideoItems,
-        showCommentPreviews: typeof values.showCommentPreviews === "boolean" ? values.showCommentPreviews : DEFAULT_OPTIONS.showCommentPreviews,
+        filterSearch: values.filterSearch !== false,
+        collectionQuery: text(values.collectionQuery).trim(),
+        fetchCommentPreviews: values.previewMode !== "light" && values.previewMode !== "off",
+        showCommentPreviews: values.previewMode !== "off" && values.showCommentPreviews !== false,
         defaultAnswerSort: values.defaultAnswerSort === "updated" ? "updated" : "default",
         defaultCommentSort: values.defaultCommentSort === "ts" ? "ts" : "score",
         blockedKeywords
@@ -850,14 +887,15 @@
       refresh ? loadQuestionPost(keyId, context) : void 0,
       apiGet(path, context)
     ]);
+    const options = await readOptions();
     const items = root ? [{ type: "post", post: root }] : [];
     for (const value of asArray(response.data)) {
       const entry = asObject(value);
       const answer = asObject(entry?.target);
-      if (!answer || answer.type !== "answer") continue;
+      if (!answer || answer.type !== "answer" || options.hidePaidContent && isPaidTarget(entry, answer)) continue;
       const question = asObject(answer.question);
       const post = mapAnswerPreview({ ...answer, question: { ...question, id } }, void 0, context, void 0, false);
-      if (post) items.push({ type: "post", post });
+      if (post && !isKeywordBlocked(post, options.blockedKeywords)) items.push({ type: "post", post });
     }
     return pageFromNextUrl(response, endpoint, path, items);
   }
@@ -870,18 +908,38 @@
     const path = pagedPath(endpoint, "?order_by=" + orderBy + "&limit=" + clampLimit(page.limit), page);
     const root = await apiGet(path, context);
     const comments = asArray(root.data).map(asObject).filter((comment) => comment !== void 0);
-    const missingPreviews = resolvedOptions.showCommentPreviews ? comments.filter(
-      (comment) => !asArray(comment.child_comments).length && (numberOrUndefined(comment.child_comment_count) ?? 0) > 0 && text(comment.id).trim()
-    ).slice(0, 4) : [];
-    const previews = new Map(await Promise.all(missingPreviews.map(async (comment) => {
-      const id = text(comment.id).trim();
-      const response = await apiGet(childCommentEndpoint(id) + "?order_by=ts&limit=2", context, true).catch(() => void 0);
-      return [id, asArray(response?.data)];
-    })));
+    const previews = /* @__PURE__ */ new Map();
+    if (resolvedOptions.showCommentPreviews) {
+      const missing = /* @__PURE__ */ new Map();
+      for (const comment of comments) {
+        const id = text(comment.id).trim();
+        if (!id) continue;
+        const children = asArray(comment.child_comments).filter((child) => text(asObject(child)?.id).trim());
+        if (children.length) {
+          previews.set(id, children);
+          missing.delete(id);
+          continue;
+        }
+        const count = numberOrUndefined(comment.child_comment_count) ?? 0;
+        if (resolvedOptions.fetchCommentPreviews && count > 0 && !previews.has(id)) missing.set(id, count);
+      }
+      const candidates = [...missing].sort((a, b) => Number(b[1] === 1) - Number(a[1] === 1)).slice(0, 4);
+      let stop = false;
+      for (let i = 0; i < candidates.length && !stop; i += 2) {
+        await Promise.all(candidates.slice(i, i + 2).map(async ([id]) => {
+          try {
+            const response = await apiGet(childCommentEndpoint(id) + "?order_by=ts&limit=2", context, true);
+            previews.set(id, asArray(response.data));
+          } catch (error) {
+            if (asObject(error)?.code !== "NotFound") stop = true;
+          }
+        }));
+      }
+    }
     const items = comments.flatMap((comment) => {
       const post = mapComment(comment, ref, context);
       if (!post) return [];
-      const children = resolvedOptions.showCommentPreviews ? previews.get(text(comment.id).trim()) ?? asArray(comment.child_comments) : [];
+      const children = previews.get(text(comment.id).trim()) ?? [];
       return [resolvedOptions.showCommentPreviews ? commentItem(post, children, ref, context) : { type: "post", post }];
     });
     if (includeSortBanner && page.direction === "refresh" && page.limit > 1 && items.length > 0) {
@@ -890,7 +948,7 @@
         type: "message",
         message: {
           key: { id: "comments-entry:" + ref.kind + ":" + ref.id, host: accountHost(context) },
-          createdAt: nowIso(),
+          createdAt: UNKNOWN_DATE,
           icon: "Messages",
           text: chinese ? "\u6309\u9ED8\u8BA4 / \u6700\u65B0\u6392\u5E8F\u67E5\u770B\u5168\u90E8\u8BC4\u8BBA \u203A" : "Sort & view all comments \u203A",
           target: { type: "post", key: { id: "comments:" + ref.kind + ":" + ref.id, host: accountHost(context) } }
@@ -959,9 +1017,18 @@
     }] : [];
     return pageFromNextUrl(root, endpoint, path, sections);
   }
-  async function loadCollection(id, page, context) {
+  async function searchCollection(id, query, page, context, options) {
+    const word = query.trim().toLowerCase();
+    const preferences = options ?? await readOptions();
+    for (let batch = 0; ; batch++) {
+      const result = await loadCollection(id, page, context, preferences);
+      const items = (result.items ?? []).filter((item) => item.type === "post" && stripTags(item.post.content.value).toLowerCase().includes(word));
+      if (items.length || !result.olderCursor || batch >= 2) return { ...result, items };
+      page = { ...page, direction: "older", cursor: result.olderCursor };
+    }
+  }
+  async function loadCollection(id, page, context, options) {
     if (page.direction === "newer") fail("Unsupported", "error.collectionNewerUnsupported", "\u77E5\u4E4E\u6536\u85CF\u5939\u4E0D\u652F\u6301\u66F4\u65B0\u65B9\u5411\u7684\u5206\u9875");
-    const options = await readOptions();
     const endpoint = "/api/v4/collections/" + id + "/items";
     const path = pagedPath(endpoint, "?limit=" + clampLimit(page.limit) + "&offset=0", page);
     const root = await apiGet(path, context);
@@ -1103,6 +1170,8 @@
     const items = [];
     const data = asArray(root.data);
     for (; index < data.length && items.length < limit; index += 1) {
+      const entry = asObject(data[index]);
+      if (options.hidePaidContent && isPaidTarget(entry, asObject(entry?.target))) continue;
       const item = mapHotItem(data[index], index + 1, context);
       if (item && !isKeywordBlocked(item, options.blockedKeywords)) items.push({ type: "post", post: item });
     }
@@ -1215,7 +1284,7 @@
       key: { id: keyId, host },
       author: mapAuthor(target.author, context),
       authorSubtitle: authorSubtitleOf(target.author),
-      createdAt: createdAtOverride ?? isoFromTimestamp(target.created_time ?? target.updated_time) ?? nowIso(),
+      createdAt: createdAtOverride ?? isoFromTimestamp(target.created_time ?? target.updated_time) ?? UNKNOWN_DATE,
       content: {
         format: "html",
         value: titleAndBody(title, excerpt)
@@ -1237,16 +1306,17 @@
     const title = decodeEntities(text(target.title)).trim();
     const body = text(target.content);
     const excerpt = previewText(body) || previewText(text(target.excerpt));
-    const keyId = "article:" + id;
+    const keyId = "article-preview:" + id;
     const voteCount = numberOrUndefined(target.voteup_count);
     const commentCount = numberOrUndefined(target.comment_count);
     return {
+      target: { type: "post", key: { id: "article:" + id, host: accountHost(context) } },
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
       authorSubtitle: authorSubtitleOf(target.author),
       createdAt: createdAtOverride ?? isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated_time
-      ) ?? nowIso(),
+      ) ?? UNKNOWN_DATE,
       content: {
         format: "html",
         value: titleAndBody(title, excerpt)
@@ -1267,14 +1337,15 @@
     if (!id) return void 0;
     const excerpt = pinExcerpt(target);
     const title = pinTitle(target) || (excerpt ? "" : pinLabel(context));
-    const keyId = "pin:" + id;
+    const keyId = "pin-preview:" + id;
     const voteCount = numberOrUndefined(target.like_count ?? target.reaction_count);
     const commentCount = numberOrUndefined(target.comment_count);
     return {
+      target: { type: "post", key: { id: "pin:" + id, host: accountHost(context) } },
       key: { id: keyId, host: accountHost(context) },
       author: mapAuthor(target.author, context),
       authorSubtitle: authorSubtitleOf(target.author),
-      createdAt: isoFromTimestamp(target.created ?? target.created_time) ?? nowIso(),
+      createdAt: isoFromTimestamp(target.created ?? target.created_time) ?? UNKNOWN_DATE,
       content: { format: "html", value: titleAndBody(title, excerpt) },
       sourceLanguages: zhihuSourceLanguages(title, excerpt),
       media: pinMedia(target, keyId),
@@ -1318,7 +1389,7 @@
     }
     return {
       key: { id: "question:" + id, host: accountHost(context) },
-      createdAt: isoFromTimestamp(target.created ?? target.created_time ?? target.updated_time) ?? nowIso(),
+      createdAt: isoFromTimestamp(target.created ?? target.created_time ?? target.updated_time) ?? UNKNOWN_DATE,
       content: {
         format: "html",
         value: content
@@ -1328,8 +1399,7 @@
       detailType: full ? "post" : "article",
       url: "https://www.zhihu.com/question/" + encodeURIComponent(id),
       repliesCount: answerCount,
-      actions: readOnlyPostActions(void 0, answerCount),
-      ...full ? { sourceChannel: { id: "zhihu-question", name: chinese ? "\u77E5\u4E4E\u95EE\u9898" : "Zhihu Question" } } : {}
+      actions: readOnlyPostActions(void 0, answerCount)
     };
   }
   function mapVideoPreview(target, context) {
@@ -1348,7 +1418,7 @@
       authorSubtitle: authorSubtitleOf(target.author),
       createdAt: isoFromTimestamp(
         target.created_time ?? target.created ?? target.updated
-      ) ?? nowIso(),
+      ) ?? UNKNOWN_DATE,
       content: { format: "html", value: titleAndBody(title, excerpt) },
       sourceLanguages: zhihuSourceLanguages(title, excerpt),
       media: imageMedia(
@@ -1406,7 +1476,7 @@
     const targetType = text(target.type);
     const targetId = text(target.id).trim();
     if (!targetId) return void 0;
-    const createdAt = isoFromTimestamp(entry.created_time) ?? nowIso();
+    const createdAt = isoFromTimestamp(entry.created_time ?? target.created_time ?? target.created) ?? UNKNOWN_DATE;
     const thumbnail = text(target.thumbnail) || text(target.cover_url);
     let post;
     if (targetType === "answer") {
@@ -1466,7 +1536,7 @@
     const url = ref.kind === "answer" ? questionId ? "https://www.zhihu.com/question/" + encodeURIComponent(questionId) + "/answer/" + encodeURIComponent(ref.id) : "https://www.zhihu.com/answer/" + encodeURIComponent(ref.id) : "https://zhuanlan.zhihu.com/p/" + encodeURIComponent(ref.id);
     const createdAt = isoFromTimestamp(
       root.created_time ?? root.updated_time ?? root.created ?? root.updated
-    ) ?? nowIso();
+    ) ?? UNKNOWN_DATE;
     return {
       key,
       title,
@@ -1590,7 +1660,7 @@
       key: { id: "comment:" + id, host: accountHost(context) },
       author: mapAuthor(authorObject, context),
       authorSubtitle: compactPreview ? sanitizeSingleLine(extraSubtitle, 60) : authorSubtitleOf(authorObject, extraSubtitle || void 0),
-      createdAt: isoFromTimestamp(comment.created_time) ?? nowIso(),
+      createdAt: isoFromTimestamp(comment.created_time) ?? UNKNOWN_DATE,
       content: { format: "html", value: mainHtml },
       sourceLanguages: zhihuSourceLanguages(stripTags(body)),
       media,
@@ -1804,18 +1874,6 @@
       return { value: await flare.credential.read() };
     }
   }
-  async function replaceCredentialOptimistic(value, revision) {
-    if (revision) {
-      const replaced = await flare.credential.replace(value, { expectedRevision: revision });
-      if (replaced) return;
-      const latest = await readCredentialSnapshot();
-      if (latest.revision) {
-        await flare.credential.replace(value, { expectedRevision: latest.revision });
-        return;
-      }
-    }
-    await flare.credential.replace(value);
-  }
   async function syncResponseCookies(headers, context) {
     if (context.scope !== "account" || !context.credentialAvailable) return;
     const updates = parseSetCookieHeaders(headers);
@@ -1910,9 +1968,9 @@
     return Number.isInteger(seconds) && seconds >= 0 && seconds <= 604800 ? seconds : void 0;
   }
   function parseArticleKey(id) {
-    const match = /^(answer(?:-detail)?|question-answer|article|pin|question):(\d+)$/.exec(id);
+    const match = /^(answer(?:-detail)?|question-answer|article(?:-preview)?|pin(?:-preview)?|question):(\d+)$/.exec(id);
     if (!match) return void 0;
-    const kind = match[1];
+    const kind = match[1].replace(/-preview$/, "");
     return { kind: kind === "question-answer" || kind === "answer-detail" ? "answer" : kind, id: match[2] };
   }
   function parseCommentsKey(id) {
@@ -2456,9 +2514,6 @@
     const milliseconds = raw > 1e12 ? raw : raw * 1e3;
     const date = new Date(milliseconds);
     return Number.isFinite(date.getTime()) ? date.toISOString() : void 0;
-  }
-  function nowIso() {
-    return (/* @__PURE__ */ new Date()).toISOString();
   }
   function accountHost(context) {
     return context.origin.slice("https://".length);

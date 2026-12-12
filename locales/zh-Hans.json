@@ -1,4 +1,5 @@
 {
+  "error.accountMismatch": "请使用原账号完成验证",
   "plugin.name": "知乎",
   "plugin.description": "知乎热榜、推荐、关注动态与回答/文章详情",
   "platform.name": "知乎",

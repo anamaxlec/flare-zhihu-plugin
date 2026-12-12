@@ -1,232 +1,141 @@
 import { connectSettings } from "./sdk.mjs";
 
-const DEFAULTS = {
-  hidePaidContent: false,
-  hideVideoItems: false,
-  showCommentPreviews: true,
-  defaultAnswerSort: "default",
-  defaultCommentSort: "score",
-  blockedKeywords: "",
-  settingsTheme: "light",
+const english = {
+  "title": "Zhihu",
+  "group0": "Reading",
+  "defaultAnswerSort": "Answer order",
+  "defaultAnswerSortdefault": "Default",
+  "defaultAnswerSortupdated": "Recently updated",
+  "defaultCommentSort": "Comment order",
+  "defaultCommentSortscore": "Default",
+  "defaultCommentSortts": "Newest",
+  "previewMode": "Reply previews",
+  "previewModeHint": "Auto fetches up to four threads per page, single replies first. Light uses included replies only.",
+  "previewModelight": "Light",
+  "previewModefull": "Auto",
+  "previewModeoff": "Replies link only",
+  "group1": "Content filters",
+  "hidePaidContent": "Hide paid content",
+  "hideVideoItems": "Hide video posts",
+  "filterSearch": "Apply filters to search results",
+  "blockedKeywords": "Blocked keywords",
+  "blockedKeywordsHint": "Match titles or previews. Separate entries with commas or new lines.",
+  "collectionQuery": "Find in collections",
+  "collectionQueryHint": "Filter saved titles and previews. Clear to show all.",
+  "reset": "Reset defaults"
 };
-
-const COPY = {
-  zh: {
-    title: "知乎",
-    readonlyBadge: "只读模式",
-    subtitle: "不含赞同、关注、评论与发想法，降低账号风控风险",
-    sectionFeed: "信息流过滤",
-    hidePaidLabel: "隐藏盐选 / 付费内容",
-    hidePaidHint: "过滤推荐和关注流中的盐选专栏与付费推广条目",
-    hideVideoLabel: "隐藏视频卡片",
-    hideVideoHint: "在信息流中跳过知乎视频（zvideo）条目",
-    keywordsLabel: "关键词屏蔽",
-    keywordsPlaceholder: "例如：广告, 推广",
-    keywordsHint: "标题或摘要包含任意关键词时自动隐藏，支持换行或逗号分隔",
-    applyKeywords: "应用屏蔽词",
-    sectionDetail: "详情与评论",
-    answerSortLabel: "问题页回答默认排序",
-    answerSortHint: "打开问题详情时优先使用的回答排序方式",
-    commentSortLabel: "评论区默认排序",
-    commentSortHint: "打开回答、文章或想法评论时的默认顺序",
-    sortDefault: "默认排序",
-    sortNewest: "最新排序",
-    previewsLabel: "显示楼中楼预览",
-    previewsHint: "关闭可减少额外子评论请求，加快加载并降低触发风控概率",
-    reset: "恢复默认设置",
-    saved: "设置已保存",
-    resetDone: "已恢复默认设置",
-    conflict: "设置已在别处更改，已同步最新值",
-    themeToDark: "深色",
-    themeToLight: "浅色",
-    unavailable: "无法连接 Flare 设置桥接：",
-  },
-  en: {
-    title: "Zhihu",
-    readonlyBadge: "Read-only",
-    subtitle: "No votes, follows, comments, or posting to keep accounts safe",
-    sectionFeed: "Feed Filtering",
-    hidePaidLabel: "Hide paid / Yanxuan content",
-    hidePaidHint: "Filter paid columns and Yanxuan entries in feeds",
-    hideVideoLabel: "Hide video cards",
-    hideVideoHint: "Skip Zhihu video (zvideo) entries in timelines",
-    keywordsLabel: "Blocked keywords",
-    keywordsPlaceholder: "e.g. promo, spam",
-    keywordsHint: "Hide items matching any keyword (comma or newline separated)",
-    applyKeywords: "Apply",
-    sectionDetail: "Details & Comments",
-    answerSortLabel: "Default answer sort",
-    answerSortHint: "Initial sort when opening question answers",
-    commentSortLabel: "Default comment sort",
-    commentSortHint: "Initial sort when opening comments",
-    sortDefault: "Default",
-    sortNewest: "Newest",
-    previewsLabel: "Show nested reply previews",
-    previewsHint: "Disable to avoid extra sub-comment requests and lower rate-limit risk",
-    reset: "Reset defaults",
-    saved: "Settings saved",
-    resetDone: "Defaults restored",
-    conflict: "Settings changed elsewhere; reloaded latest values",
-    themeToDark: "Dark",
-    themeToLight: "Light",
-    unavailable: "Unable to connect to Flare settings bridge: ",
-  },
-};
-
-const isZh = (navigator.language || "").toLowerCase().startsWith("zh");
-const copy = isZh ? COPY.zh : COPY.en;
-document.documentElement.lang = isZh ? "zh-Hans" : "en";
-document.title = copy.title;
-
-for (const node of document.querySelectorAll("[data-i18n]")) {
-  const key = node.getAttribute("data-i18n");
-  if (key && key in copy) node.textContent = copy[key];
+const zh = navigator.language.toLowerCase().startsWith("zh");
+if (!zh) {
+  document.documentElement.lang = "en";
+  document.title = english.title;
+  for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = english[el.dataset.i18n];
 }
 
-const snackbar = document.querySelector("#snackbar");
-const themeToggle = document.querySelector("#themeToggle");
-const saveKeywordsBtn = document.querySelector("#saveKeywords");
-const resetBtn = document.querySelector("#reset");
-const keywordChips = document.querySelector("#keywordChips");
-const inputs = {
-  hidePaidContent: document.querySelector("#hidePaidContent"),
-  hideVideoItems: document.querySelector("#hideVideoItems"),
-  showCommentPreviews: document.querySelector("#showCommentPreviews"),
-  blockedKeywords: document.querySelector("#blockedKeywords"),
-};
-inputs.blockedKeywords.placeholder = copy.keywordsPlaceholder;
-
-let current = { ...DEFAULTS };
+const controls = [...document.querySelectorAll("input,textarea,select")];
+const theme = document.querySelector("#themeToggle");
+const reset = document.querySelector("#reset");
+const snack = document.querySelector("#snackbar");
+const valueOf = el => el.type === "checkbox" ? el.checked : el.value;
+const defaults = Object.fromEntries(controls.map(el => [el.id, valueOf(el)]));
 let store;
 let revision;
-let snackTimer;
+let timer;
+let queue = Promise.resolve();
 
-function showSnack(message) {
-  snackbar.textContent = message;
-  snackbar.classList.add("visible");
-  clearTimeout(snackTimer);
-  snackTimer = setTimeout(() => snackbar.classList.remove("visible"), 2200);
+function notify(text) {
+  snack.textContent = text;
+  snack.classList.add("visible");
+  clearTimeout(timer);
+  timer = setTimeout(() => snack.classList.remove("visible"), 2200);
 }
 
-function renderChips(raw) {
-  keywordChips.textContent = "";
-  const list = raw.split(/[\r\n,，]+/).map((s) => s.trim()).filter(Boolean).slice(0, 8);
-  for (const kw of list) {
-    const chip = document.createElement("span");
-    chip.className = "kw-chip";
-    chip.textContent = kw;
-    keywordChips.appendChild(chip);
+function setTheme(mode) {
+  document.documentElement.dataset.theme = mode;
+  theme.textContent = mode === "dark" ? (zh ? "☀ 浅色" : "☀ Light") : (zh ? "☾ 深色" : "☾ Dark");
+}
+
+function syncControls() {
+  for (const el of controls) {
+    if (el.tagName === "SELECT") el.title = el.selectedOptions[0]?.textContent || "";
   }
 }
 
-function applyTheme(theme) {
-  const resolved = theme === "dark" ? "dark" : "light";
-  document.documentElement.dataset.theme = resolved;
-  themeToggle.textContent = resolved === "dark" ? "☀ " + copy.themeToLight : "☾ " + copy.themeToDark;
-}
-
-function applySegmented(groupName, value) {
-  const container = document.querySelector(`[data-group="${groupName}"]`);
-  if (!container) return;
-  for (const btn of container.querySelectorAll(".m3-seg-btn")) {
-    btn.setAttribute("aria-checked", String(btn.dataset.value === value));
+function apply(values) {
+  if (!values.previewMode && typeof values.showCommentPreviews === "boolean") {
+    values = { ...values, previewMode: values.showCommentPreviews ? "full" : "off" };
   }
-}
-
-function applyValues(values) {
-  current = {
-    hidePaidContent: typeof values.hidePaidContent === "boolean" ? values.hidePaidContent : DEFAULTS.hidePaidContent,
-    hideVideoItems: typeof values.hideVideoItems === "boolean" ? values.hideVideoItems : DEFAULTS.hideVideoItems,
-    showCommentPreviews: typeof values.showCommentPreviews === "boolean"
-      ? values.showCommentPreviews
-      : DEFAULTS.showCommentPreviews,
-    defaultAnswerSort: values.defaultAnswerSort === "updated" ? "updated" : "default",
-    defaultCommentSort: values.defaultCommentSort === "ts" ? "ts" : "score",
-    blockedKeywords: typeof values.blockedKeywords === "string"
-      ? values.blockedKeywords
-      : DEFAULTS.blockedKeywords,
-    settingsTheme: values.settingsTheme === "dark" ? "dark" : "light",
-  };
-  inputs.hidePaidContent.checked = current.hidePaidContent;
-  inputs.hideVideoItems.checked = current.hideVideoItems;
-  inputs.showCommentPreviews.checked = current.showCommentPreviews;
-  inputs.blockedKeywords.value = current.blockedKeywords;
-  renderChips(current.blockedKeywords);
-  applySegmented("defaultAnswerSort", current.defaultAnswerSort);
-  applySegmented("defaultCommentSort", current.defaultCommentSort);
-  applyTheme(current.settingsTheme);
+  for (const el of controls) {
+    const value = values[el.id] ?? defaults[el.id];
+    if (el.type === "checkbox") el.checked = value === true;
+    else if (el.tagName === "SELECT") el.value = [...el.options].some(o => o.value === value) ? value : defaults[el.id];
+    else el.value = typeof value === "string" ? value : "";
+  }
+  setTheme(values.settingsTheme === "dark" ? "dark" : "light");
+  syncControls();
 }
 
 async function reload() {
   const snapshot = await store.read();
   revision = snapshot.revision;
-  applyValues(snapshot.values || {});
+  apply(snapshot.values || {});
 }
 
-async function savePatch(patch, toast = copy.saved) {
-  const next = { ...current, ...patch };
-  try {
-    const result = await store.write({ set: next }, { expectedRevision: revision });
+function save(patch) {
+  if (patch.previewMode) patch.showCommentPreviews = patch.previewMode !== "off";
+  queue = queue.then(async () => {
+    const result = await store.write({ set: patch }, { expectedRevision: revision });
     revision = result.revision;
-    current = next;
-    showSnack(toast);
-  } catch (error) {
-    if (error && error.code === "storage.conflict") {
-      await reload();
-      showSnack(copy.conflict);
-    } else {
-      showSnack(error && error.message ? error.message : String(error));
-    }
-  }
+    notify(zh ? "设置已保存" : "Saved");
+  }).catch(async error => {
+    try { await reload(); } catch { disable(true); }
+    notify(error?.code === "storage.conflict"
+      ? (zh ? "设置已更改，请重试" : "Settings changed. Try again.")
+      : (zh ? "保存失败" : "Unable to save"));
+  });
 }
 
+function disable(value) {
+  for (const el of [...controls, reset, theme]) el.disabled = value;
+}
+
+disable(true);
 try {
   const sdk = await connectSettings();
   store = sdk.storage.open("options");
   await reload();
-
-  inputs.hidePaidContent.addEventListener("change", () => savePatch({ hidePaidContent: inputs.hidePaidContent.checked }));
-  inputs.hideVideoItems.addEventListener("change", () => savePatch({ hideVideoItems: inputs.hideVideoItems.checked }));
-  inputs.showCommentPreviews.addEventListener("change", () => savePatch({ showCommentPreviews: inputs.showCommentPreviews.checked }));
-
-  for (const btn of document.querySelectorAll('[data-group="defaultAnswerSort"] .m3-seg-btn')) {
-    btn.addEventListener("click", () => {
-      const value = btn.dataset.value === "updated" ? "updated" : "default";
-      applySegmented("defaultAnswerSort", value);
-      savePatch({ defaultAnswerSort: value });
+  disable(false);
+  for (const el of controls) {
+    if (el.tagName === "TEXTAREA") {
+      let timer;
+      const flush = () => {
+        if (!timer) return;
+        clearTimeout(timer);
+        timer = undefined;
+        save({ [el.id]: el.value });
+      };
+      el.addEventListener("input", event => {
+        clearTimeout(timer);
+        timer = event.isComposing ? undefined : setTimeout(flush, 350);
+      });
+      el.addEventListener("blur", flush);
+      document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
+      continue;
+    }
+    el.addEventListener("change", () => {
+      syncControls();
+      save({ [el.id]: valueOf(el) });
     });
   }
-
-  for (const btn of document.querySelectorAll('[data-group="defaultCommentSort"] .m3-seg-btn')) {
-    btn.addEventListener("click", () => {
-      const value = btn.dataset.value === "ts" ? "ts" : "score";
-      applySegmented("defaultCommentSort", value);
-      savePatch({ defaultCommentSort: value });
-    });
-  }
-
-  inputs.blockedKeywords.addEventListener("input", () => renderChips(inputs.blockedKeywords.value));
-  saveKeywordsBtn.addEventListener("click", () => {
-    const trimmed = inputs.blockedKeywords.value.trim();
-    inputs.blockedKeywords.value = trimmed;
-    renderChips(trimmed);
-    savePatch({ blockedKeywords: trimmed });
+  theme.addEventListener("click", () => {
+    const settingsTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    setTheme(settingsTheme);
+    save({ settingsTheme });
   });
-
-  themeToggle.addEventListener("click", () => {
-    const nextTheme = current.settingsTheme === "dark" ? "light" : "dark";
-    applyTheme(nextTheme);
-    savePatch({ settingsTheme: nextTheme });
+  reset.addEventListener("click", () => {
+    const values = { ...defaults, settingsTheme: document.documentElement.dataset.theme };
+    apply(values);
+    save(values);
   });
-
-  resetBtn.addEventListener("click", async () => {
-    const preservedTheme = current.settingsTheme;
-    const defaults = { ...DEFAULTS, settingsTheme: preservedTheme };
-    applyValues(defaults);
-    await savePatch(defaults, copy.resetDone);
-  });
-} catch (error) {
-  saveKeywordsBtn.disabled = true;
-  resetBtn.disabled = true;
-  showSnack(copy.unavailable + (error && error.message ? error.message : String(error)));
+} catch {
+  notify(zh ? "请在 Flare 插件设置中打开" : "Open in Flare plugin settings");
 }
